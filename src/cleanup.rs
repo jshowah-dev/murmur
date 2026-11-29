@@ -479,6 +479,45 @@ fn join_decimals(text: &str) -> String {
     out.join(" ")
 }
 
+/// A time the speech model wrote as bare digits comes out with a colon: "at 815, so" → "at 8:15, so",
+/// "by 8.15." → "by 8:15.". Only after "at", "by", "around" and the like, and only where the number
+/// ends a clause or "am", "pm", "tonight" and such come next, so "at 815 Main" and "by 250 people" stay.
+fn join_clock(text: &str) -> String {
+    let tokens: Vec<&str> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    for (i, tok) in tokens.iter().enumerate() {
+        let cue = out.last().is_some_and(|p| {
+            p.ends_with(|c: char| c.is_alphabetic()) && matches!(bare(p).as_str(), "at" | "by" | "around" | "until" | "till" | "before" | "after")
+        });
+        out.push(cue.then(|| clock(tok, tokens.get(i + 1).copied())).flatten().unwrap_or_else(|| tok.to_string()));
+    }
+    out.join(" ")
+}
+
+/// "815" or "8.15" (with any punctuation after it) as "8:15", when what follows says it's a time.
+fn clock(tok: &str, next: Option<&str>) -> Option<String> {
+    let core = tok.trim_end_matches(['.', ',', ';', '!', '?']);
+    let trail = &tok[core.len()..];
+    let (h, m) = match core.split_once('.') {
+        Some((h, m)) => (h, m),
+        None if (3..=4).contains(&core.len()) => core.split_at(core.len() - 2),
+        None => return None,
+    };
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if !digits(h) || h.len() > 2 || h.starts_with('0') || !digits(m) || m.len() != 2 {
+        return None;
+    }
+    let (hour, min): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    let suffix = next.map(bare).is_some_and(|w| matches!(w.as_str(), "am" | "pm" | "a.m" | "p.m" | "o'clock"));
+    let follows = next.map(bare).is_some_and(|w| {
+        matches!(w.as_str(), "tonight" | "tomorrow" | "today" | "this" | "sharp" | "and" | "so" | "then" | "but" | "or")
+    });
+    // "at 800" is more likely a count than a time unless "am" or "pm" says so
+    let round = core.len() > 2 && !core.contains('.') && min == 0 && !suffix;
+    let ends = !trail.is_empty() || next.is_none();
+    ((1..=12).contains(&hour) && min <= 59 && !round && (ends || suffix || follows)).then(|| format!("{hour}:{m}{trail}"))
+}
+
 const ONES: &[&str] = &[
     "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
     "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
@@ -910,7 +949,7 @@ pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, p
         s = apply_punctuation(&s);
     }
     // before the dictionary too, so a sound-alike term cannot take "dot" or "dash"
-    s = apply_symbols(&join_decimals(&words_to_digits(&join_dates(&join_quarters(&s)))), &cfg.symbols, profile);
+    s = apply_symbols(&join_clock(&join_decimals(&words_to_digits(&join_dates(&join_quarters(&s))))), &cfg.symbols, profile);
     s = dict.apply(&s);
     // after the dictionary, so a swap there ("claude" → "cloud") can't overrule the context
     s = crate::homophones::apply(&s);
@@ -1314,6 +1353,19 @@ best,
             ("Focus on one thing.", "Focus on one thing."),
             ("Pick one two.", "Pick one two."),
             ("Ready on eleven, twenty people.", "Ready on 11, 20 people."),
+            // digits the speech model wrote for a time
+            ("It went out to Greg and I at 815, so that's good.", "It went out to Greg and I at 8:15, so that's good."),
+            ("It went out at 8.15.", "It went out at 8:15."),
+            ("Meet at 1130 pm.", "Meet at 11:30 pm."),
+            ("Done by 8.15 tonight.", "Done by 8:15 tonight."),
+            ("Meet at 800 am.", "Meet at 8:00 am."),
+            // not a time
+            ("Grew by 250 people.", "Grew by 250 people."),
+            ("Ship it at 815 Main Street.", "Ship it at 815 Main Street."),
+            ("Capped at 800.", "Capped at 800."),
+            ("Up 8.15 points.", "Up 8.15 points."),
+            ("Rates at 8.15%.", "Rates at 8.15%."),
+            ("Selling at $8.15.", "Selling at $8.15."),
         ] {
             assert_eq!(clean(said, &d, &Snippets::default(), &c), want, "{said}");
         }
