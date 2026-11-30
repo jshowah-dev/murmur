@@ -186,6 +186,8 @@ impl State {
         self.recording = false;
         self.tell_preview(PreviewCmd::Stop);
         let _ = self.tx.send(PipelineMsg::Processing);
+        // 0 until min_silence_ms has passed: how often the words were all in before the release
+        let quiet_ms = self.vad.as_ref().map_or(0, |v| v.quiet_samples() / 16);
         let segs = self.vad.as_mut().map(|v| v.flush()).unwrap_or_default();
         self.collect_segments(segs);
         // Both are Accessibility round trips to the app in front, so they run while the speech
@@ -255,7 +257,7 @@ impl State {
         let inject = inject::paste(&pasted).map_err(|e| log::error!("paste: {e:#}")).ok();
         let ms = |a: Instant, b: Instant| b.duration_since(a).as_millis();
         log::info!(
-            "dictated {} chars, release_to_text_ms={} (queue {}, decode {} on {tail_secs:.1}s tail, clean {}, paste {})",
+            "dictated {} chars, release_to_text_ms={} (queue {}, decode {} on {tail_secs:.1}s tail, clean {}, paste {}, quiet {quiet_ms} before)",
             cleaned.chars().count(),
             released.elapsed().as_millis(),
             ms(released, picked_up),

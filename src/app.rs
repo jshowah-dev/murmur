@@ -899,7 +899,10 @@ pub fn main() -> Result<()> {
                 ring.clear();
             }
         }
-        std::thread::sleep(Duration::from_millis(15));
+        // a hotkey event ends the wait: a release mustn't sit out the rest of a tick
+        let mut woken = crossbeam_channel::Select::new();
+        woken.recv(&hk_rx);
+        let _ = woken.ready_timeout(Duration::from_millis(15));
     }
     // a dictation already let go of is still decoded and pasted: Shutdown queues behind it
     let _ = cmd_tx.send(PipelineCmd::Shutdown);

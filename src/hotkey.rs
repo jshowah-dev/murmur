@@ -25,6 +25,8 @@ pub enum HotkeyEvent {
 }
 
 const POLL: Duration = Duration::from_millis(30);
+/// While recording: the time to notice the key coming up is added to every dictation.
+const POLL_RECORDING: Duration = Duration::from_millis(5);
 const MIN_HOLD: Duration = Duration::from_millis(150);
 /// Max gap between a short tap's release and the next press for the pair to count as a double-tap.
 const DOUBLE_TAP: Duration = Duration::from_millis(300);
@@ -202,7 +204,7 @@ pub fn spawn(ptt_vks: Arc<Mutex<Vec<u16>>>, max: Duration, tx: Sender<HotkeyEven
                         m = Machine::new(max);
                     }
                 }
-                sleep(POLL);
+                sleep(if m.recording() { POLL_RECORDING } else { POLL });
             }
         })
         .expect("spawn hotkey thread")
