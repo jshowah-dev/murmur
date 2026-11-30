@@ -63,6 +63,93 @@ fn prioritized<T>(load: impl FnOnce() -> T) -> T {
     load()
 }
 
+/// What the whole process had used up to one moment: the difference across a decode says whether
+/// a slow one was computing, waiting for a core, or waiting for memory. Every thread is counted,
+/// the preview's and the windows' too.
+#[cfg(target_os = "macos")]
+pub struct Usage {
+    user_us: i64,
+    sys_us: i64,
+    /// Time threads were running or ready to run; past the CPU time, they had no core to run on.
+    runnable_ns: u64,
+    faults: i64,
+    /// Faults that read from disk.
+    pageins: i64,
+    /// Times a thread was pushed off its core. macOS keeps no count of the times one chose to wait.
+    preempted: i64,
+    /// Pages the whole Mac took back out of compressed memory; no per-process count exists.
+    decompressions: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl Usage {
+    #[allow(deprecated)]
+    pub fn now() -> Usage {
+        use std::sync::OnceLock;
+        static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+        static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+        unsafe {
+            let mut ru: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut ru);
+            let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut info as *mut _ as *mut libc::rusage_info_t);
+            let (numer, denom) = *TIMEBASE.get_or_init(|| {
+                let mut tb = libc::mach_timebase_info { numer: 1, denom: 1 };
+                libc::mach_timebase_info(&mut tb);
+                (tb.numer as u64, tb.denom.max(1) as u64)
+            });
+            let mut vm: libc::vm_statistics64 = std::mem::zeroed();
+            let mut count = libc::HOST_VM_INFO64_COUNT;
+            let host = *HOST.get_or_init(|| libc::mach_host_self());
+            libc::host_statistics64(host, libc::HOST_VM_INFO64, &mut vm as *mut _ as libc::host_info64_t, &mut count);
+            let us = |t: libc::timeval| t.tv_sec * 1_000_000 + t.tv_usec as i64;
+            Usage {
+                user_us: us(ru.ru_utime),
+                sys_us: us(ru.ru_stime),
+                runnable_ns: info.ri_runnable_time * numer / denom,
+                faults: ru.ru_minflt + ru.ru_majflt,
+                pageins: ru.ru_majflt,
+                preempted: ru.ru_nivcsw,
+                decompressions: vm.decompressions,
+            }
+        }
+    }
+
+    /// What was used since `self` was taken, for the log.
+    pub fn spent(&self) -> String {
+        let now = Usage::now();
+        let (user, sys) = ((now.user_us - self.user_us) / 1000, (now.sys_us - self.sys_us) / 1000);
+        let runnable = (now.runnable_ns.saturating_sub(self.runnable_ns) / 1_000_000) as i64;
+        format!(
+            ", cpu {user}+{sys} ms user+system, {} ms waiting for a core, {} faults, {} pageins, {} preempted, {} decompressions",
+            (runnable - user - sys).max(0),
+            now.faults - self.faults,
+            now.pageins - self.pageins,
+            now.preempted - self.preempted,
+            now.decompressions.saturating_sub(self.decompressions)
+        )
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub struct Usage;
+
+#[cfg(not(target_os = "macos"))]
+impl Usage {
+    pub fn now() -> Usage {
+        Usage
+    }
+
+    pub fn spent(&self) -> String {
+        String::new()
+    }
+}
+
+/// How long a decode of this much audio takes on a free machine, in ms (M5, 1,897 dictations).
+pub fn expected_ms(samples: usize) -> u128 {
+    65 + 32 * samples as u128 / 16_000
+}
+
 pub struct Recognizer {
     inner: OfflineRecognizer,
 }
@@ -100,5 +187,34 @@ impl Recognizer {
         let text = stream.get_result().map(|r| r.text).unwrap_or_default();
         log::debug!("transcribed {:.2}s audio in {:.3}s: {text}", samples.len() as f32 / 16_000.0, t0.elapsed().as_secs_f32());
         text.trim().to_string()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// The counters move: a zero in the log has to mean none, not a counter macOS doesn't keep.
+    #[test]
+    fn usage_counts_cpu_and_faults() {
+        let before = Usage::now();
+        let mut pages = vec![0u8; 64 << 20];
+        let mut x = 0u64;
+        for i in 0..40_000_000u64 {
+            x = x.wrapping_mul(31).wrapping_add(i);
+        }
+        for p in pages.chunks_mut(4096) {
+            p[0] = x as u8;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = Usage::now();
+        eprintln!("{}", before.spent());
+        assert!(now.user_us > before.user_us, "user time");
+        assert!(now.faults - before.faults > 1000, "faults {}", now.faults - before.faults);
+        // one busy thread with cores free: ready to run for about as long as it ran
+        let (cpu, runnable) = (now.user_us + now.sys_us - before.user_us - before.sys_us, (now.runnable_ns - before.runnable_ns) as i64 / 1000);
+        assert!(runnable >= cpu * 9 / 10 && runnable < cpu * 3 + 50_000, "runnable {runnable} us, cpu {cpu} us");
+        assert!(now.decompressions > 0, "decompressions");
+        std::hint::black_box(pages);
     }
 }

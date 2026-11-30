@@ -16,6 +16,21 @@ const GAIN: f32 = 7.0;
 #[cfg(not(target_os = "macos"))]
 const GAIN: f32 = 1.0;
 
+/// A window this much quieter than the recording's loudest one isn't voice. Measured against the
+/// loudest, not a fixed level, because mics differ sevenfold (`GAIN`).
+const VOICE_RATIO: f32 = 0.1;
+
+/// How many windows at the end of `levels` are quieter than voice, leaving the last `skip` out of
+/// both the count and the loudest: the key's own click lands there.
+fn quiet_windows(levels: &[f32], skip: usize) -> usize {
+    let levels = &levels[..levels.len().saturating_sub(skip)];
+    let loudest = levels.iter().fold(0f32, |m, l| m.max(*l));
+    if loudest <= 0.0 {
+        return 0;
+    }
+    levels.iter().rev().take_while(|l| **l < loudest * VOICE_RATIO).count()
+}
+
 pub struct Segment {
     pub samples: Vec<f32>,
     /// How many of `samples` are speech, after the pre-roll. Less than `samples.len() - PRE_ROLL`
@@ -30,6 +45,8 @@ pub struct Vad {
     fed: Vec<f32>,
     /// Where in `fed` the last finished segment ended.
     last_end: usize,
+    /// The rms of every window in `fed`.
+    levels: Vec<f32>,
 }
 
 impl Vad {
@@ -49,7 +66,7 @@ impl Vad {
         config.num_threads = 1;
         config.provider = Some("cpu".into());
         let inner = VoiceActivityDetector::create(&config, 120.0).ok_or_else(|| anyhow!("create VAD from {}", model.display()))?;
-        Ok(Vad { inner, pending: Vec::new(), fed: Vec::new(), last_end: 0 })
+        Ok(Vad { inner, pending: Vec::new(), fed: Vec::new(), last_end: 0, levels: Vec::new() })
     }
 
     fn drain(&mut self) -> Vec<Segment> {
@@ -70,6 +87,7 @@ impl Vad {
 
     fn feed(&mut self, window: &[f32]) {
         self.fed.extend_from_slice(window);
+        self.levels.push(crate::audio::rms(window));
         if GAIN == 1.0 {
             self.inner.accept_waveform(window);
         } else {
@@ -109,9 +127,17 @@ impl Vad {
         }
     }
 
+    /// How long before the last `tail` samples the voice stopped, to the nearest window, 0 when it
+    /// hadn't. Unlike `quiet_samples` it doesn't wait for `min_silence_duration`, so it sees a
+    /// pause of 100 ms. Call before `flush`, which pads with silence.
+    pub fn voice_ended(&self, tail: usize) -> usize {
+        quiet_windows(&self.levels, tail.div_ceil(WINDOW)) * WINDOW
+    }
+
     pub fn reset(&mut self) {
         self.pending.clear();
         self.fed.clear();
+        self.levels.clear();
         self.last_end = 0;
         self.inner.reset();
         let _ = self.drain();
@@ -169,6 +195,53 @@ mod tests {
         assert!((16_000..32_000).contains(&quiet), "quiet={quiet}");
         vad.reset();
         assert_eq!(vad.quiet_samples(), 0);
+    }
+
+    /// 300 ms after the speech, too short for the detector to end the segment, the pause is seen.
+    #[test]
+    fn voice_ended_sees_a_short_pause() {
+        let cfg = crate::config::Config::default();
+        let wav = cfg.model_dir_path().join("test_wavs").join("0.wav");
+        if !cfg.vad_model_path().exists() || !wav.exists() {
+            eprintln!("model not installed; skipped");
+            return;
+        }
+        let wave = sherpa_onnx::Wave::read(&wav.to_string_lossy()).expect("read wav");
+        // cut where the voice is still going, so the only quiet is the 300 ms added
+        let last = wave.samples().iter().rposition(|s| s.abs() > 0.1).expect("the WAV has speech");
+        let mut vad = Vad::new(&cfg.vad_model_path(), 500).unwrap();
+        let mut audio = wave.samples()[..last].to_vec();
+        audio.extend(std::iter::repeat_n(0.0, 4_800));
+        vad.push(&audio);
+        let ended = vad.voice_ended(0);
+        eprintln!("quiet_samples={} voice_ended={ended}", vad.quiet_samples());
+        assert_eq!(vad.quiet_samples(), 0, "the detector hasn't called the pause yet");
+        assert!((4_800 - 2 * WINDOW..=4_800 + 2 * WINDOW).contains(&ended), "ended={ended}");
+        // the last 100 ms came after the key: 200 ms of quiet before it
+        let before = vad.voice_ended(1_600);
+        assert!((3_200 - 2 * WINDOW..=3_200 + 2 * WINDOW).contains(&before), "before={before}");
+        vad.reset();
+        assert_eq!(vad.voice_ended(0), 0);
+    }
+
+    #[test]
+    fn quiet_windows_counts_back_to_the_voice() {
+        assert_eq!(quiet_windows(&[0.2, 0.3, 0.01, 0.02, 0.0], 0), 3);
+        // still speaking
+        assert_eq!(quiet_windows(&[0.2, 0.3, 0.25], 0), 0);
+        // a soft last syllable, a quarter of the loudest, is voice
+        assert_eq!(quiet_windows(&[0.2, 0.05, 0.0], 0), 1);
+        // silence throughout: there was no voice to end
+        assert_eq!(quiet_windows(&[0.0, 0.0], 0), 0);
+        assert_eq!(quiet_windows(&[], 3), 0);
+    }
+
+    /// The key's click in the last windows is louder than the voice and is neither counted as
+    /// voice nor allowed to set the level.
+    #[test]
+    fn quiet_windows_leaves_the_click_out() {
+        assert_eq!(quiet_windows(&[0.02, 0.03, 0.001, 0.001, 0.5, 0.4], 2), 2);
+        assert_eq!(quiet_windows(&[0.02, 0.03, 0.001, 0.001, 0.5, 0.4], 0), 0);
     }
 
     /// The detector hears the mic GAIN times louder, but what's transcribed is the mic as it was.

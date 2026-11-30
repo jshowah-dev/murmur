@@ -127,8 +127,12 @@ impl State {
     fn decode_chunk(&mut self) {
         if let Some(rec) = self.rec.as_ref() {
             let t0 = Instant::now();
+            let before = crate::stt::Usage::now();
             let text = rec.transcribe(&self.speech);
-            log::info!("chunk: {:.1}s audio decoded in {}ms", self.speech.len() as f32 / 16_000.0, t0.elapsed().as_millis());
+            let ms = t0.elapsed().as_millis();
+            // "slow" marks the stalls: what the process used across one says what it waited on
+            let slow = if ms > 3 * crate::stt::expected_ms(self.speech.len()) { " slow" } else { "" };
+            log::info!("chunk: {:.1}s audio decoded in {ms}ms{slow}{}", self.speech.len() as f32 / 16_000.0, before.spent());
             // mid-recording, at a pause: this text replaces the preview's words for the stretch
             if self.recording {
                 self.tell_preview(PreviewCmd::Commit(text.clone()));
@@ -186,8 +190,10 @@ impl State {
         self.recording = false;
         self.tell_preview(PreviewCmd::Stop);
         let _ = self.tx.send(PipelineMsg::Processing);
-        // 0 until min_silence_ms has passed: how often the words were all in before the release
-        let quiet_ms = self.vad.as_ref().map_or(0, |v| v.quiet_samples() / 16);
+        // How long the words had all been in when the key came up: the audio's last `queue` ms
+        // arrived after it. Decides whether a decode started in that quiet could be done by then.
+        let tail = picked_up.duration_since(released).as_millis() as usize * 16;
+        let quiet_ms = self.vad.as_ref().map_or(0, |v| v.voice_ended(tail) / 16);
         let segs = self.vad.as_mut().map(|v| v.flush()).unwrap_or_default();
         self.collect_segments(segs);
         // Both are Accessibility round trips to the app in front, so they run while the speech
@@ -257,7 +263,7 @@ impl State {
         let inject = inject::paste(&pasted).map_err(|e| log::error!("paste: {e:#}")).ok();
         let ms = |a: Instant, b: Instant| b.duration_since(a).as_millis();
         log::info!(
-            "dictated {} chars, release_to_text_ms={} (queue {}, decode {} on {tail_secs:.1}s tail, clean {}, paste {}, quiet {quiet_ms} before)",
+            "dictated {} chars, release_to_text_ms={} (queue {}, decode {} on {tail_secs:.1}s tail, clean {}, paste {}, voice ended {quiet_ms} ms before release)",
             cleaned.chars().count(),
             released.elapsed().as_millis(),
             ms(released, picked_up),
