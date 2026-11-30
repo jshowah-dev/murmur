@@ -69,6 +69,12 @@ fn pause_ready(buffered: usize, quiet: usize) -> bool {
     buffered >= PAUSE_MIN && quiet >= LONG_PAUSE
 }
 
+/// How many samples at the end of the recording came after the key was released: the mic stays
+/// open for `RELEASE_TAIL`, however long the stop then waited behind a decode.
+fn audio_after_release(queued: Duration) -> usize {
+    queued.min(crate::app::RELEASE_TAIL).as_millis() as usize * 16
+}
+
 struct State {
     cfg: Config,
     dict: Arc<Mutex<Dictionary>>,
@@ -190,9 +196,9 @@ impl State {
         self.recording = false;
         self.tell_preview(PreviewCmd::Stop);
         let _ = self.tx.send(PipelineMsg::Processing);
-        // How long the words had all been in when the key came up: the audio's last `queue` ms
-        // arrived after it. Decides whether a decode started in that quiet could be done by then.
-        let tail = picked_up.duration_since(released).as_millis() as usize * 16;
+        // How long the words had all been in when the key came up. Decides whether a decode
+        // started in that quiet could be done by then.
+        let tail = audio_after_release(picked_up.duration_since(released));
         let quiet_ms = self.vad.as_ref().map_or(0, |v| v.voice_ended(tail) / 16);
         let segs = self.vad.as_mut().map(|v| v.flush()).unwrap_or_default();
         self.collect_segments(segs);
@@ -392,6 +398,12 @@ mod tests {
         assert!(!pause_ready(16_000 * 5, 16_000 * 6 / 10));
         // a hesitation mid-sentence: decoding here would end the sentence with a period
         assert!(!pause_ready(16_000 * 5, 16_000 * 12 / 10));
+    }
+
+    #[test]
+    fn a_stop_that_waited_behind_a_decode_still_has_only_the_tail_after_release() {
+        assert_eq!(audio_after_release(Duration::from_millis(4_184)), 1_600);
+        assert_eq!(audio_after_release(Duration::from_millis(40)), 640);
     }
 
     #[test]

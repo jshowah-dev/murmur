@@ -925,7 +925,7 @@ const METER_GAIN: f32 = 11.0;
 const METER_GAIN: f32 = 40.0;
 
 /// How long a dictation keeps hearing after the key comes up, so its last word isn't clipped.
-const RELEASE_TAIL: Duration = Duration::from_millis(100);
+pub(crate) const RELEASE_TAIL: Duration = Duration::from_millis(100);
 
 /// Audio kept while idle and prepended on key-down: 500 ms at 16 kHz.
 const PRE_ROLL_SAMPLES: usize = 8_000;

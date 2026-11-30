@@ -16,19 +16,22 @@ const GAIN: f32 = 7.0;
 #[cfg(not(target_os = "macos"))]
 const GAIN: f32 = 1.0;
 
-/// A window this much quieter than the recording's loudest one isn't voice. Measured against the
-/// loudest, not a fixed level, because mics differ sevenfold (`GAIN`).
+/// A window this much quieter than the recording's loud ones isn't voice. Measured against the
+/// recording, not a fixed level, because mics differ sevenfold (`GAIN`).
 const VOICE_RATIO: f32 = 0.1;
 
-/// How many windows at the end of `levels` are quieter than voice, leaving the last `skip` out of
-/// both the count and the loudest: the key's own click lands there.
+/// How many windows at the end of `levels` are quieter than voice, leaving out the last `skip`,
+/// where the key coming up clicks. "Loud" is the level nine windows in ten stay under, not the
+/// loudest: the key going down clicks too, and next to a click soft speech would pass for quiet.
 fn quiet_windows(levels: &[f32], skip: usize) -> usize {
     let levels = &levels[..levels.len().saturating_sub(skip)];
-    let loudest = levels.iter().fold(0f32, |m, l| m.max(*l));
-    if loudest <= 0.0 {
+    let mut sorted = levels.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let loud = sorted.get(sorted.len().saturating_sub(1) * 9 / 10).copied().unwrap_or(0.0);
+    if loud <= 0.0 {
         return 0;
     }
-    levels.iter().rev().take_while(|l| **l < loudest * VOICE_RATIO).count()
+    levels.iter().rev().take_while(|l| **l < loud * VOICE_RATIO).count()
 }
 
 pub struct Segment {
@@ -131,7 +134,7 @@ impl Vad {
     /// hadn't. Unlike `quiet_samples` it doesn't wait for `min_silence_duration`, so it sees a
     /// pause of 100 ms. Call before `flush`, which pads with silence.
     pub fn voice_ended(&self, tail: usize) -> usize {
-        quiet_windows(&self.levels, tail.div_ceil(WINDOW)) * WINDOW
+        quiet_windows(&self.levels, (tail + WINDOW / 2) / WINDOW) * WINDOW
     }
 
     pub fn reset(&mut self) {
@@ -226,22 +229,31 @@ mod tests {
 
     #[test]
     fn quiet_windows_counts_back_to_the_voice() {
-        assert_eq!(quiet_windows(&[0.2, 0.3, 0.01, 0.02, 0.0], 0), 3);
+        let voice = |then: &[f32]| [vec![0.2; 20], then.to_vec()].concat();
+        assert_eq!(quiet_windows(&voice(&[0.01, 0.01, 0.0]), 0), 3);
         // still speaking
-        assert_eq!(quiet_windows(&[0.2, 0.3, 0.25], 0), 0);
-        // a soft last syllable, a quarter of the loudest, is voice
-        assert_eq!(quiet_windows(&[0.2, 0.05, 0.0], 0), 1);
+        assert_eq!(quiet_windows(&voice(&[]), 0), 0);
+        // a soft last syllable, a quarter of the voice, is voice
+        assert_eq!(quiet_windows(&voice(&[0.05, 0.0]), 0), 1);
         // silence throughout: there was no voice to end
-        assert_eq!(quiet_windows(&[0.0, 0.0], 0), 0);
+        assert_eq!(quiet_windows(&[0.0; 20], 0), 0);
         assert_eq!(quiet_windows(&[], 3), 0);
     }
 
-    /// The key's click in the last windows is louder than the voice and is neither counted as
-    /// voice nor allowed to set the level.
+    /// The key coming up clicks louder than the voice, in the windows after the release: they
+    /// are left out.
     #[test]
-    fn quiet_windows_leaves_the_click_out() {
-        assert_eq!(quiet_windows(&[0.02, 0.03, 0.001, 0.001, 0.5, 0.4], 2), 2);
-        assert_eq!(quiet_windows(&[0.02, 0.03, 0.001, 0.001, 0.5, 0.4], 0), 0);
+    fn quiet_windows_leaves_the_release_click_out() {
+        let levels = [vec![0.02; 20], vec![0.001, 0.001, 0.5, 0.4]].concat();
+        assert_eq!(quiet_windows(&levels, 2), 2);
+        assert_eq!(quiet_windows(&levels, 0), 0);
+    }
+
+    /// The key going down clicks too. Measured against it, the whole dictation would be quiet.
+    #[test]
+    fn quiet_windows_ignores_the_click_at_the_start() {
+        let levels = [vec![0.5, 0.5], vec![0.03; 20], vec![0.001; 3]].concat();
+        assert_eq!(quiet_windows(&levels, 0), 3);
     }
 
     /// The detector hears the mic GAIN times louder, but what's transcribed is the mic as it was.
