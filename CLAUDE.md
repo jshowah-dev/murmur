@@ -11,4 +11,5 @@ This repo doesn't use pull requests (Jeff, 2026-10-27). Every session, cloud or 
   Fix it and push again; landing closes the issue.
 - A branch under `hold/` never lands. Use it only when Jeff asks to see something before it goes in.
 - Nothing runs the tests before landing, so run them yourself before you push.
+- A transcription or formatting fix is done only when Jeff's exact failing sentence, added as a test case first, comes out right through the full cleanup pipeline. Unit tests of the parser alone don't count, and the release notes say which sentence was replayed.
 - **Landing never releases.** A release still needs a `v*` tag, and the release build runs the tests. Pull requests from forks (outside contributors) and Dependabot stay pull requests.
