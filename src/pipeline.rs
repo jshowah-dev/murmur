@@ -204,9 +204,10 @@ impl State {
         self.collect_segments(segs);
         // Both are Accessibility round trips to the app in front, so they run while the speech
         // decodes. Read at release: the profile belongs to the window that receives the text.
-        let lookup = {
+        // An edit pastes over the selection and needs neither.
+        let screen = self.screen.take();
+        let lookup = (!edit).then(|| {
             let cfg = self.cfg.clone();
-            let screen = self.screen.take();
             thread::spawn(move || {
                 let profile = if cfg.format_by_context { context::detect(&cfg) } else { Profile::Plain };
                 let before = crate::caret::char_before();
@@ -217,7 +218,7 @@ impl State {
                 });
                 (profile, before, screen.unwrap_or_default())
             })
-        };
+        });
         self.last_used = Instant::now();
         let tail_secs = self.speech.len() as f32 / 16_000.0;
         if self.speech_samples >= MIN_SPEECH_SAMPLES && !self.speech.is_empty() {
@@ -247,7 +248,7 @@ impl State {
         if let Some(p) = self.dict_file.refresh(&self.dict) {
             let _ = self.tx.send(PipelineMsg::FileProblem(p));
         }
-        let (profile, before, screen) = lookup.join().unwrap_or((Profile::Plain, None, Vec::new()));
+        let (profile, before, screen) = lookup.and_then(|h| h.join().ok()).unwrap_or((Profile::Plain, None, Vec::new()));
         log::info!("profile: {}, {} names on screen", profile.name(), screen.len());
         let cleaned = {
             let d = self.dict.lock().unwrap_or_else(|e| e.into_inner());

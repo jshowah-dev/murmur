@@ -156,13 +156,22 @@ impl SnippetFile {
         if mtime == self.mtime {
             return None;
         }
-        self.mtime = mtime;
         if mtime.is_none() {
+            self.mtime = mtime;
             self.current = Snippets::default();
             self.loaded = false;
             return None;
         }
-        match std::fs::read_to_string(&self.path).map_err(anyhow::Error::from).and_then(|s| Snippets::from_toml(&s)) {
+        // briefly locked (a scanner, a rename in flight): keep the old mtime so the next dictation retries
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("snippets.toml not readable yet: {e}");
+                return None;
+            }
+        };
+        self.mtime = mtime;
+        match Snippets::from_toml(&text) {
             Ok(s) => {
                 log::info!("loaded {} snippets", s.snippets.len());
                 self.current = s;

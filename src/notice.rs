@@ -140,8 +140,13 @@ pub fn model_missing_balloon(model_dir: &Path, config: &Path) -> Balloon {
 }
 
 /// The mic wouldn't open at startup, after a pause, or after the device went away.
+#[cfg(windows)]
+const MIC_SETTINGS: &str = "Windows privacy settings";
+#[cfg(not(windows))]
+const MIC_SETTINGS: &str = "System Settings › Privacy & Security › Microphone";
+
 pub fn mic_balloon(key: &str) -> Balloon {
-    let body = format!("Check one is connected and allowed in Windows privacy settings. Murmur tries again when you press {key}.");
+    let body = format!("Check one is connected and allowed in {MIC_SETTINGS}. Murmur tries again when you press {key}.");
     Balloon { title: "Can't open the microphone".into(), body: cut(&body, BODY_MAX), open: vec![] }
 }
 
@@ -332,7 +337,7 @@ mod tests {
         assert_eq!(b.open, vec![cfg]);
         let b = mic_balloon("Right Ctrl");
         assert_eq!(b.title, "Can't open the microphone");
-        assert_eq!(b.body, "Check one is connected and allowed in Windows privacy settings. Murmur tries again when you press Right Ctrl.");
+        assert_eq!(b.body, format!("Check one is connected and allowed in {MIC_SETTINGS}. Murmur tries again when you press Right Ctrl."));
         assert!(b.open.is_empty());
         let b = upgrade_balloon(640);
         assert_eq!(b.title, "A new speech model is available (640 MB)");
