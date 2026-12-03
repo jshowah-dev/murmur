@@ -112,7 +112,9 @@ jobs:
             ${{ steps.setup.outputs.name }}.sha256
 
   macos:
-    runs-on: macos-latest
+    # macos-latest (macOS 26 arm64) ran out of machines on 2026-12-03: the v0.5.36 job was dropped
+    # twice after 15 min unassigned, while macos-15 started in 90 s. The app targets macOS 13.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
