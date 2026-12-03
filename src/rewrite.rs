@@ -52,7 +52,12 @@ pub fn wants_rewrite(text: &str) -> bool {
 pub fn accept(input: &str, output: &str) -> Option<String> {
     let out = output.trim().trim_matches(|c| c == '"' || c == '`' || c == '“' || c == '”').trim();
     let (before, after) = (words(input), words(out));
-    let tail = after.len().min(3);
+    // the words after the last marker are the final version: "today, sorry, Friday" ends on one
+    let said_after = (0..before.len())
+        .rev()
+        .find_map(|i| MARKERS.iter().filter(|m| before[i..].len() >= m.len() && before[i..].iter().zip(m.iter()).all(|(w, m)| w == m)).map(|m| before.len() - i - m.len()).min())
+        .unwrap_or(3);
+    let tail = after.len().min(3).min(said_after.max(1));
     let ok = !after.is_empty()
         && after.len() < before.len()
         && after.len() * 10 >= before.len() * 3
@@ -186,6 +191,13 @@ mod tests {
         assert_eq!(accept("Thanks for the update. Sorry, I missed your call earlier.", "Thanks for the update."), None);
         assert_eq!(accept("What time is it? Actually, never mind, I found it.", "What time is it?"), None);
         assert_eq!(accept("What time is it? Actually, never mind, I found it.", "I found it.").as_deref(), Some("I found it."));
+    }
+
+    #[test]
+    fn a_one_word_correction_is_kept() {
+        assert_eq!(accept("Ship it today, sorry, Friday.", "Ship it Friday.").as_deref(), Some("Ship it Friday."));
+        assert_eq!(accept("Meet Tuesday, no wait, Wednesday.", "Meet Wednesday.").as_deref(), Some("Meet Wednesday."));
+        assert_eq!(accept("Thanks for that. Sorry, bye.", "Thanks for that."), None);
     }
 
     #[test]

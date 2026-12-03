@@ -785,6 +785,8 @@ pub fn main() -> Result<()> {
                     said_in = say(&mut mote, &overlay, Message::plain(said), overlay.centre_physical(), None);
                 }
                 PipelineMsg::Error(s) => {
+                    // an error mid-dictation must not leave the speakers muted
+                    output_mute.restore();
                     captioning = false;
                     caption.hide();
                     overlay.set(resting(paused));

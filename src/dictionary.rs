@@ -142,7 +142,8 @@ impl Dictionary {
     fn phrases(&self) -> Vec<(Vec<String>, &str)> {
         let mut v: Vec<(Vec<String>, &str)> = Vec::new();
         for t in self.terms.iter().filter(|t| !t.written.trim().is_empty()) {
-            v.push((vec![t.written.to_ascii_lowercase()], &t.written));
+            // split like the spoken forms, or a two-word name ("Showah Co") never matches
+            v.push((t.written.to_ascii_lowercase().split_whitespace().map(String::from).collect(), &t.written));
             for s in &t.spoken {
                 let words: Vec<String> = s.to_ascii_lowercase().split_whitespace().map(String::from).collect();
                 if !words.is_empty() {
@@ -275,6 +276,8 @@ impl Dictionary {
                 let n = new.join(" ");
                 let (_, o_core, _) = split_token(&o);
                 let (_, n_core, _) = split_token(&n);
+                // whole words, not stems: "brinks" -> "Brinks" is the name, not "Brink" plus "s"
+                let (o_word, n_word) = (o_core, n_core);
                 let (o_stem, o_suf) = strip_suffix(o_core);
                 let (n_stem, n_suf) = strip_suffix(n_core);
                 // Only strip the written (after) side's suffix when both sides share the
@@ -285,9 +288,21 @@ impl Dictionary {
                 } else {
                     (o_stem, n_core)
                 };
+                // Only the case changed ("murmur" -> "Murmur"): the written form alone does it,
+                // since exact matching ignores case. A common word stays as the model cased it.
+                if !n_word.is_empty() && o_word != n_word && o_word.eq_ignore_ascii_case(n_word) && !phonetic::is_common(n_word) {
+                    if let Some(t) = this.terms.iter_mut().find(|t| t.written.eq_ignore_ascii_case(n_word)) {
+                        t.written = n_word.to_string();
+                        learned.push(t.clone());
+                    } else {
+                        let t = Term { written: n_word.to_string(), spoken: vec![], phonetic: false };
+                        this.terms.push(t.clone());
+                        learned.push(t);
+                    }
+                }
                 // Never learn a common word as a spoken form: exact matching would then
                 // rewrite it everywhere ("all" -> "Call" after a clipped first word).
-                if !o_core.is_empty() && !n_core.is_empty() && !phonetic::is_common(o_core) && !o_core.eq_ignore_ascii_case(n_core) && !crate::homophones::paired(o_core, n_core) && phonetic::similar(o_core, n_core) {
+                else if !o_core.is_empty() && !n_core.is_empty() && !phonetic::is_common(o_core) && !o_core.eq_ignore_ascii_case(n_core) && !crate::homophones::paired(o_core, n_core) && phonetic::similar(o_core, n_core) {
                     let spoken = o_core.to_ascii_lowercase();
                     if let Some(t) = this.terms.iter_mut().find(|t| t.written == n_core) {
                         if !t.spoken.contains(&spoken) {
@@ -541,6 +556,28 @@ mod tests {
         assert_eq!(learned.len(), 1);
         assert_eq!(learned[0].written, "Hermes");
         assert_eq!(d.apply("hermez"), "Hermes");
+    }
+
+    #[test]
+    fn learn_a_capital_only_fix() {
+        let mut d = Dictionary::from_terms(vec![]);
+        let learned = d.learn("we shipped murmur today", "we shipped Murmur today");
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].written, "Murmur");
+        assert_eq!(d.apply("open murmur now"), "open Murmur now");
+        // a common word keeps the model's case
+        assert!(Dictionary::from_terms(vec![]).learn("and the cat", "and The cat").is_empty());
+        // an existing term takes the new case instead of gaining a twin
+        let mut d = Dictionary::from_terms(vec![Term { written: "brinks".into(), spoken: vec![], phonetic: true }]);
+        d.learn("call brinks", "call Brinks");
+        assert_eq!(d.terms.len(), 1);
+        assert_eq!(d.terms[0].written, "Brinks");
+    }
+
+    #[test]
+    fn a_two_word_written_form_matches_in_any_case() {
+        let d = Dictionary::from_terms(vec![Term { written: "Showah Co".into(), spoken: vec![], phonetic: false }]);
+        assert_eq!(d.apply("email showah co, today"), "email Showah Co, today");
     }
 
     #[test]

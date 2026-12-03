@@ -15,6 +15,10 @@ fn strip_fillers(text: &str, fillers: &[String]) -> String {
             // keep the filler's trailing sentence punctuation on the previous token
             if tok.ends_with(['.', '!', '?']) {
                 if let Some(last) = out.last_mut() {
+                    // "I think, um. Yes." → "I think. Yes.", not "think,."
+                    if last.ends_with([',', ';', ':']) {
+                        last.pop();
+                    }
                     if !last.ends_with(['.', '!', '?']) {
                         last.push_str(&tok[tok.len() - 1..]);
                     }
@@ -315,7 +319,9 @@ fn apply_commands(text: &str) -> String {
     let mut i = 0;
     while i < tokens.len() {
         let cur = bare(tokens[i]);
-        if cur == "new" && i + 1 < tokens.len() {
+        // after "a", "an" or "the" it's the words: "add a new line", "the new paragraph"
+        let article = out.last().is_some_and(|p| matches!(bare(p).as_str(), "a" | "an" | "the"));
+        if cur == "new" && i + 1 < tokens.len() && !article {
             let next = bare(tokens[i + 1]);
             let brk = match next.as_str() {
                 "line" => Some("\n"),
@@ -1119,7 +1125,21 @@ best,
     #[test]
     fn spoken_commands_consecutive() {
         let (d, c) = env();
-        assert_eq!(clean("a new line new line b", &d, &Snippets::default(), &c), "A\n\nB");
+        assert_eq!(clean("x new line new line y", &d, &Snippets::default(), &c), "X\n\nY");
+    }
+
+    #[test]
+    fn new_line_after_an_article_is_words() {
+        let (d, c) = env();
+        assert_eq!(clean("Add a new line item for the HAWB.", &d, &Snippets::default(), &c), "Add a new line item for the HAWB.");
+        assert_eq!(clean("Start the new paragraph with the date.", &d, &Snippets::default(), &c), "Start the new paragraph with the date.");
+        assert_eq!(clean("Thanks, new line, Jeff.", &d, &Snippets::default(), &c), "Thanks.\nJeff.");
+    }
+
+    #[test]
+    fn a_filler_with_a_period_after_a_comma_leaves_one_mark() {
+        let (d, c) = bare_env();
+        assert_eq!(clean("I think, um. Yes.", &d, &Snippets::default(), &c), "I think. Yes.");
     }
 
     #[test]
