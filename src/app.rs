@@ -22,17 +22,15 @@ use platform::Rect as RECT;
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
+/// A log past MAX_LOG_BYTES starts over, the old one kept as murmur.log.1: emptying it lost the
+/// run before an update, the one that said why its progress note didn't show (2026-12-03).
 /// `may_truncate` is false for the editor process: the running app may be writing to this log.
 fn open_log(path: &std::path::Path, may_truncate: bool) -> std::io::Result<std::fs::File> {
-    let truncate = may_truncate && std::fs::metadata(path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true);
-    if truncate {
-        opts.write(true).truncate(true);
-    } else {
-        opts.append(true);
+    if may_truncate && std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        // replaces the older .1; if the rename fails, the log just keeps growing
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
-    opts.open(path)
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
 }
 
 fn init_logging(may_truncate: bool) {
@@ -1262,10 +1260,13 @@ mod tests {
     }
 
     #[test]
-    fn oversized_log_is_truncated_when_allowed() {
+    fn oversized_log_starts_over_and_keeps_the_old_one_when_allowed() {
         let p = big_log("truncate");
+        let old = p.with_extension("log.1");
+        std::fs::write(&old, b"older").unwrap();
         drop(open_log(&p, true).unwrap());
         assert_eq!(std::fs::metadata(&p).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(&old).unwrap().len(), MAX_LOG_BYTES + 1, "the previous run's log replaces the older one");
     }
 
     #[test]
