@@ -1,0 +1,3 @@
+## Fixes
+
+- **A pause mid-sentence no longer ends the sentence.** After a pause of 1.6 s or more, Murmur transcribes what you've said so far, and the model could end that piece with a period ("demons that are. Being spawned"). Murmur now checks each split by transcribing the few seconds on both sides of it together, and keeps the period only where the model still hears a sentence end. Replayed: "It literally feels like a fight against demons that are being spawned from my own heart and mind." (two recordings with a 2 s pause), plus the same sentence followed by "The build passed on the first try. Now we can ship it to the team." to check a real sentence end is kept.

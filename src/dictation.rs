@@ -112,6 +112,15 @@ impl Dictation {
         (text, split_ms)
     }
 
+    /// Ends the last chunk's text with a period, as the model sometimes does at a pause: for
+    /// replaying a recording the model happened not to end that way.
+    #[doc(hidden)]
+    pub fn end_with_period(&mut self) {
+        if let Some(t) = self.texts.last_mut().filter(|t| !t.ends_with(['.', '?', '!'])) {
+            t.push('.');
+        }
+    }
+
     /// The whole recording's text, which leaves this empty.
     pub fn take_text(&mut self) -> String {
         let text = std::mem::take(&mut self.texts).join(" ");
