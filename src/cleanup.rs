@@ -92,12 +92,33 @@ fn in_dictionary(word: &str, dict: &Dictionary) -> bool {
         .any(|t| t.written.eq_ignore_ascii_case(word) || t.spoken.iter().any(|s| s.eq_ignore_ascii_case(word)))
 }
 
+/// True when `frags`, two short made-up words in a row, sound like the start of `next` cut off: the
+/// model wrote a "dic-" as "dach sh" before "dictionary" (Jeff, 2026-12-03). Each fragment is
+/// lowercase (so not a name), unpunctuated, and not a common word, jargon or dictionary term. One
+/// fragment alone isn't enough: the common-word list misses real words ("coin counter", "glee club").
+fn sounds_cut_off(frags: &[&str], next: &str, dict: &Dictionary) -> bool {
+    let fragment = |f: &&str| {
+        f.len() <= 4
+            && f.chars().all(|c| c.is_ascii_lowercase())
+            && !crate::phonetic::is_common(f)
+            && !JARGON.contains(f)
+            && !in_dictionary(f, dict)
+    };
+    if frags.len() != 2 || !frags.iter().all(fragment) {
+        return false;
+    }
+    let (said, whole) = (crate::phonetic::key(&frags.concat()), crate::phonetic::key(&bare(next)));
+    said.len() >= 2 && whole.len() > said.len() && whole.starts_with(&said)
+}
+
 /// Each stutter goes and the word after it stays, keeping that word's punctuation.
 fn drop_stutters(text: &str, dict: &Dictionary) -> String {
     let mut out: Vec<&str> = Vec::new();
     for tok in text.split(' ') {
         if out.last().is_some_and(|prev| stutters(prev, tok, dict)) {
             out.pop();
+        } else if out.len() >= 2 && sounds_cut_off(&out[out.len() - 2..], tok, dict) {
+            out.truncate(out.len() - 2);
         }
         out.push(tok);
     }
@@ -1593,6 +1614,28 @@ Jeff"
     fn a_counted_1_stays_a_digit() {
         for s in ["every 1 hour", "every 1 day or so", "no 1.5 build", "every 10 minutes", "any 1st draft", "every 1 or 2 weeks", "version 1 is out"] {
             assert_eq!(super::join_pronouns(s), s);
+        }
+    }
+
+    /// Jeff's dictation, 2026-12-03: a cut-off "dic-" the model wrote as "dach sh".
+    #[test]
+    fn jeffs_dach_sh_dictionary_sentence_comes_out_right() {
+        let (d, c) = bare_env();
+        let raw = "I guess I can just do the corrections and get those in the dach sh dictionary.";
+        assert_eq!(clean(raw, &d, &Snippets::default(), &c), "I guess I can just do the corrections and get those in the dictionary.");
+    }
+
+    #[test]
+    fn a_false_start_that_sounds_like_the_next_word_goes() {
+        let (d, _) = bare_env();
+        assert_eq!(super::drop_stutters("in the dach sh dictionary", &d), "in the dictionary");
+    }
+
+    #[test]
+    fn real_or_unrelated_words_before_a_word_stay() {
+        let (d, _) = bare_env();
+        for s in ["the Dach dictionary", "a dachs dog", "the kubectl command", "a coin counter", "the glee club", "a dairy truck", "put sh in the dictionary", "the dach, sh dictionary"] {
+            assert_eq!(super::drop_stutters(s, &d), s);
         }
     }
 }
