@@ -260,6 +260,9 @@ impl State {
         };
         let cleaned = crate::rewrite::rewrite(&self.cfg, &cleaned).unwrap_or(cleaned);
         let cleaned_at = Instant::now();
+        if self.cfg.keep_corpus {
+            murmur_lib::corpus::dictated(&raw, &cleaned, profile);
+        }
         if cleanup::opens_with_scratch(&raw, &self.cfg) {
             log::info!("scratch that, then {} chars", cleaned.chars().count());
             let _ = self.tx.send(PipelineMsg::Replace(Entry { raw, cleaned, inject: None, at: Instant::now() }));

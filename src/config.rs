@@ -58,6 +58,9 @@ pub struct Config {
     pub rewrite_url: String,
     /// The model the rewrite asks for.
     pub rewrite_model: String,
+    /// Keep every dictation's heard and pasted text, and your fix-last corrections, in
+    /// corpus.jsonl beside this file, to measure accuracy on your own speech. Stays on this machine.
+    pub keep_corpus: bool,
 }
 
 impl Default for Config {
@@ -86,6 +89,7 @@ impl Default for Config {
             rewrite: false,
             rewrite_url: "http://localhost:11434/v1".into(),
             rewrite_model: "gemma3:4b".into(),
+            keep_corpus: false,
         }
     }
 }

@@ -77,7 +77,7 @@ pub(crate) fn fix_message(o: &FixOutcome) -> Option<Message> {
     Some(Message(spans))
 }
 
-pub fn fix_last(history: &mut History, dict: &Arc<Mutex<Dictionary>>) -> FixOutcome {
+pub fn fix_last(history: &mut History, dict: &Arc<Mutex<Dictionary>>, keep_corpus: bool) -> FixOutcome {
     let Some(last) = history.last().cloned() else {
         return FixOutcome { nothing_to_fix: true, ..Default::default() };
     };
@@ -90,6 +90,9 @@ pub fn fix_last(history: &mut History, dict: &Arc<Mutex<Dictionary>>) -> FixOutc
     let edited = edited.trim().to_string();
     if edited == last.cleaned {
         return out;
+    }
+    if keep_corpus {
+        murmur_lib::corpus::fixed(&last.raw, &last.cleaned, &edited);
     }
     {
         let mut d = dict.lock().unwrap_or_else(|e| e.into_inner());

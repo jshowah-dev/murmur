@@ -488,7 +488,7 @@ pub fn main() -> Result<()> {
                     }
                 }
                 TrayEvent::FixLast => {
-                    let out = correction::fix_last(&mut history, &dict);
+                    let out = correction::fix_last(&mut history, &dict, cfg.keep_corpus);
                     said_in = after_fix(out, true, &mut mote, &overlay);
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
@@ -695,7 +695,7 @@ pub fn main() -> Result<()> {
                 }
                 HotkeyEvent::FixLast => {
                     log::info!("fix-last hotkey");
-                    let out = correction::fix_last(&mut history, &dict);
+                    let out = correction::fix_last(&mut history, &dict, cfg.keep_corpus);
                     said_in = after_fix(out, false, &mut mote, &overlay);
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }

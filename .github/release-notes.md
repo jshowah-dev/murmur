@@ -4,3 +4,7 @@
 - **"Auto open" no longer comes out as "otto open".** Before a feature word such as open, save, update or fill, "otto" is written "auto"; Otto the name is left alone.
 
 Replayed through the full cleanup pipeline: "With this new version, otto open it for every 1 under all circumstances, but allow them to dismiss it. And prompt them again after 30 days if they have not added the app as a shortcut."
+
+## New
+
+- **An accuracy record of your own speech, if you want one.** With `keep_corpus = true`, each dictation's heard and pasted text, and every fix you make with Shift and the key, goes into `corpus.jsonl` beside your settings. It never leaves your computer, and a replay test measures how often the pasted text was wrong and whether a change fixes your real mistakes.
