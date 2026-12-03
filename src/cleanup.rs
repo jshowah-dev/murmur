@@ -791,6 +791,38 @@ fn with_suffix(n: u64) -> String {
     format!("{n}{suffix}")
 }
 
+/// Words a "1" after "every" or "no" counts, so it stays a digit: "every 1 hour".
+const COUNTED: &[&str] = &[
+    "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "month", "months", "year", "years", "second", "seconds",
+    "time", "times", "percent", "or", "to",
+];
+
+/// The model sometimes writes "everyone" as "every 1": after "every", "any", "some" or "no", a bare
+/// "1" is the pronoun ("everyone", "no one"), or "one" before "of" ("every one of them"), unless
+/// what follows counts it ("every 1 hour").
+fn join_pronouns(text: &str) -> String {
+    let tokens: Vec<&str> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let (tok, one) = (tokens[i], tokens.get(i + 1).copied().unwrap_or(""));
+        let det = tok.to_lowercase();
+        let trail = one.trim_start_matches('1');
+        let bare_one = one.starts_with('1') && one.len() - trail.len() == 1 && trail.chars().all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+        let next = if trail.is_empty() { tokens.get(i + 2).map(|t| bare(t)) } else { None };
+        let counted = next.as_deref().is_some_and(|n| COUNTED.contains(&n) || n.starts_with(|c: char| c.is_ascii_digit()));
+        if matches!(det.as_str(), "every" | "any" | "some" | "no") && bare_one && !counted {
+            let joined = det != "no" && next.as_deref() != Some("of");
+            out.push(format!("{tok}{}{trail}", if joined { "one" } else { " one" }));
+            i += 2;
+            continue;
+        }
+        out.push(tok.to_string());
+        i += 1;
+    }
+    out.join(" ")
+}
+
 /// "Q 3" or "Q three" → "Q3". First, so "Q 3 twenty twenty 7" is not read as March 20th.
 fn join_quarters(text: &str) -> String {
     let tokens: Vec<&str> = text.split(' ').collect();
@@ -949,7 +981,7 @@ pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, p
         s = apply_punctuation(&s);
     }
     // before the dictionary too, so a sound-alike term cannot take "dot" or "dash"
-    s = apply_symbols(&join_clock(&join_decimals(&words_to_digits(&join_dates(&join_quarters(&s))))), &cfg.symbols, profile);
+    s = apply_symbols(&join_clock(&join_decimals(&join_pronouns(&words_to_digits(&join_dates(&join_quarters(&s)))))), &cfg.symbols, profile);
     s = dict.apply(&s);
     // after the dictionary, so a swap there ("claude" → "cloud") can't overrule the context
     s = crate::homophones::apply(&s);
@@ -1534,5 +1566,33 @@ Jeff"
         assert_eq!(spaced_after(Some('.'), "\nNext"), "\nNext", "a leading new line command");
         assert_eq!(spaced_after(Some('d'), ", then"), ", then");
         assert_eq!(spaced_after(Some('.'), ""), "");
+    }
+    /// Jeff's dictation, 2026-12-03: the model heard "auto" as "otto" and wrote "everyone" as "every 1".
+    #[test]
+    fn jeffs_otto_every_1_sentence_comes_out_right() {
+        let (d, c) = bare_env();
+        let raw = "With this new version, otto open it for every 1 under all circumstances, but allow them to dismiss it. And prompt them again after 30 days if they have not added the app as a shortcut.";
+        assert_eq!(
+            clean(raw, &d, &Snippets::default(), &c),
+            "With this new version, auto open it for everyone under all circumstances, but allow them to dismiss it. And prompt them again after 30 days if they have not added the app as a shortcut."
+        );
+    }
+
+    #[test]
+    fn a_digit_1_after_every_any_some_no_is_the_pronoun() {
+        assert_eq!(super::join_pronouns("thanks every 1."), "thanks everyone.");
+        assert_eq!(super::join_pronouns("Every 1 agreed"), "Everyone agreed");
+        assert_eq!(super::join_pronouns("is any 1 there?"), "is anyone there?");
+        assert_eq!(super::join_pronouns("some 1 called"), "someone called");
+        assert_eq!(super::join_pronouns("no 1, really"), "no one, really");
+        assert_eq!(super::join_pronouns("every 1 of them"), "every one of them");
+        assert_eq!(super::join_pronouns("any 1 of these"), "any one of these");
+    }
+
+    #[test]
+    fn a_counted_1_stays_a_digit() {
+        for s in ["every 1 hour", "every 1 day or so", "no 1.5 build", "every 10 minutes", "any 1st draft", "every 1 or 2 weeks", "version 1 is out"] {
+            assert_eq!(super::join_pronouns(s), s);
+        }
     }
 }

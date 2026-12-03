@@ -40,6 +40,20 @@ const PAIRS: &[Pair] = &[Pair {
     ],
     word_prev: &["private", "public", "hybrid", "dark", "rain", "storm", "white", "grey", "gray"],
     word_prev_the: &["in", "into", "to", "from", "on", "onto", "off", "above", "behind", "through"],
+}, Pair {
+    // "auto open" heard as "otto open" (Jeff, 2026-12-03): a feature verb after it means "auto"
+    name: "Otto",
+    word: "auto",
+    name_next: &[],
+    name_prev: &[],
+    word_next: &[
+        "open", "opens", "opened", "save", "saves", "saved", "update", "updates", "updated", "fill", "fills", "filled", "correct",
+        "corrects", "corrected", "complete", "completes", "start", "starts", "started", "launch", "launches", "play", "plays", "detect",
+        "detects", "renew", "renews", "format", "formats", "scroll", "reply", "replies", "dismiss", "dismisses", "close", "closes",
+        "sync", "syncs", "refresh", "refreshes", "archive", "archives", "delete", "deletes", "pilot", "mode", "generate", "generated",
+    ],
+    word_prev: &[],
+    word_prev_the: &[],
 }];
 
 const CURLY: char = '\u{2019}';
