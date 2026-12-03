@@ -1,6 +1,7 @@
 //! One recording's speech: buffered between VAD segments and decoded in chunks at long pauses.
 //! The model punctuates each chunk as if it were whole, so a chunk can end with a period where
-//! the speaker only paused ("demons that are. being spawned"). Each split is checked by decoding
+//! the speaker only paused ("demons that are. being spawned"), or start the next with a capital
+//! ("because the Spring is squeaking"). Each split is checked by decoding
 //! the audio on both sides of it together, and the chunks are joined the way the model punctuates
 //! them when it hears both sides.
 
@@ -92,7 +93,9 @@ impl Dictation {
         let mut split_ms = 0;
         if !text.is_empty() {
             let mut next = text.clone();
-            if let Some(prev) = self.texts.last_mut().filter(|p| p.ends_with('.') && !self.seam_tail.is_empty()) {
+            // a period before the split or a capital after it may be the model's, not the speaker's
+            let suspect = |p: &String| p.ends_with('.') || next.starts_with(char::is_uppercase);
+            if let Some(prev) = self.texts.last_mut().filter(|p| suspect(p) && !self.seam_tail.is_empty()) {
                 let t0 = Instant::now();
                 let mut seam = self.seam_tail.clone();
                 seam.extend(std::iter::repeat_n(0.0, SEGMENT_GAP));
@@ -133,8 +136,7 @@ fn bare(tok: &str) -> String {
     tok.chars().filter(|c| c.is_alphanumeric() || *c == '\'').flat_map(char::to_lowercase).collect()
 }
 
-/// `prev` and `next`, two chunks either side of a split where `prev` ends with a period, joined
-/// as one sentence when `heard`, the audio across the split decoded together, has no sentence end
+/// `prev` and `next`, two chunks either side of a split, joined as one sentence when `heard`, the audio across the split decoded together, has no sentence end
 /// between `prev`'s last word and `next`'s first. None keeps the sentence break, also when `heard`
 /// doesn't have those two words side by side.
 pub fn join_seam(prev: &str, next: &str, heard: &str) -> Option<(String, String)> {
@@ -151,7 +153,7 @@ pub fn join_seam(prev: &str, next: &str, heard: &str) -> Option<(String, String)
     }
     // the model's own mark at the split, a comma or nothing
     let mark = &end[end.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
-    let joined_prev = format!("{}{mark}", prev.trim_end_matches('.'));
+    let joined_prev = format!("{}{mark}", prev.trim_end_matches(['.', ',']));
     let joined_next = if start.starts_with(char::is_lowercase) {
         let mut c = next.chars();
         c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
@@ -194,6 +196,20 @@ mod tests {
     #[test]
     fn a_capital_the_model_drops_mid_sentence_is_lowered() {
         assert_eq!(joined("The demons that are.", "Being spawned.", "demons that are being spawned"), Some("The demons that are being spawned.".into()));
+    }
+
+    #[test]
+    fn a_capital_after_a_split_mid_sentence_is_lowered() {
+        // Jeff, 2026-12-03: a pause after "because the"
+        assert_eq!(
+            joined("I was going to call the guy who fixed our garage door last spring because the", "Spring is squeaking again.", "spring because the spring is squeaking"),
+            Some("I was going to call the guy who fixed our garage door last spring because the spring is squeaking again.".into())
+        );
+    }
+
+    #[test]
+    fn a_comma_is_not_doubled() {
+        assert_eq!(joined("When it rained,", "We stayed in.", "when it rained, we stayed"), Some("When it rained, we stayed in.".into()));
     }
 
     #[test]
