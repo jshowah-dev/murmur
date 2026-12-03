@@ -2,6 +2,7 @@ use crate::cleanup;
 use crate::config::Config;
 use crate::context::{self, Profile};
 use crate::dictionary::{self, Dictionary, DictionaryFile};
+use murmur_lib::dictation::Dictation;
 use crate::history::Entry;
 use crate::inject;
 use crate::notice::{self, FileProblem};
@@ -42,33 +43,6 @@ pub enum PipelineMsg {
 
 /// A one-word answer ("yes", "done") can have under 300 ms of voiced speech.
 const MIN_SPEECH_SAMPLES: usize = 16_000 * 120 / 1000;
-// silence inserted between VAD segments so the model hears the pause but sees one utterance
-const SEGMENT_GAP: usize = 16_000 * 200 / 1000;
-/// Long recordings are decoded in chunks while they are still being made: whole-utterance
-/// decode time and memory grow faster than the audio (283 s took 56 s and 3 GB).
-const CHUNK_MIN: usize = 16_000 * 20;
-/// The VAD force-splits speech at 15 s (`max_speech_duration`); a segment this long may end
-/// mid-word, so a chunk only ends on a segment shorter than this.
-const NATURAL_MAX: usize = 16_000 * 14;
-
-/// A pause this long usually ends a sentence, so decoding there doesn't put a period mid-sentence
-/// the way decoding at every 500 ms VAD pause did. 1 s still split a sentence at a short
-/// hesitation (Mac, 2026-10-28).
-const LONG_PAUSE: usize = 16_000 * 16 / 10;
-/// Less speech than this waits for the next pause: a short fragment decodes poorly on its own.
-const PAUSE_MIN: usize = 16_000 * 3;
-
-/// True when the buffered speech is long enough to decode now and the last segment ended at a pause.
-fn chunk_ready(buffered: usize, last_segment: usize) -> bool {
-    buffered >= CHUNK_MIN && last_segment < NATURAL_MAX
-}
-
-/// True when the speaker has paused long enough to decode what's buffered while they're quiet,
-/// so a release only waits for the speech after the last long pause.
-fn pause_ready(buffered: usize, quiet: usize) -> bool {
-    buffered >= PAUSE_MIN && quiet >= LONG_PAUSE
-}
-
 /// How many samples at the end of the recording came after the key was released: the mic stays
 /// open for `RELEASE_TAIL`, however long the stop then waited behind a decode.
 fn audio_after_release(queued: Duration) -> usize {
@@ -83,10 +57,8 @@ struct State {
     tx: Sender<PipelineMsg>,
     vad: Option<Vad>,
     rec: Option<Recognizer>,
-    speech: Vec<f32>,
-    speech_samples: usize,
-    /// Text of chunks already decoded during this recording.
-    texts: Vec<String>,
+    /// This recording's speech and the text of the chunks already decoded.
+    speech: Dictation,
     recording: bool,
     last_used: Instant,
     /// The live preview's thread, when it's on: it hears the same audio and each chunk's text.
@@ -107,22 +79,6 @@ impl State {
         Ok(())
     }
 
-    /// Segments are buffered, not transcribed: the model punctuates whatever it is
-    /// given as a full sentence, so per-segment decoding turned every pause into a period.
-    /// Returns the speech length of the last segment, 0 if there were none.
-    fn collect_segments(&mut self, segs: Vec<crate::vad::Segment>) -> usize {
-        let mut last = 0;
-        for s in segs {
-            last = s.speech;
-            self.speech_samples += last;
-            if !self.speech.is_empty() {
-                self.speech.extend(std::iter::repeat_n(0.0, SEGMENT_GAP));
-            }
-            self.speech.extend(s.samples);
-        }
-        last
-    }
-
     fn tell_preview(&self, cmd: PreviewCmd) {
         if let Some(p) = &self.preview {
             let _ = p.send(cmd);
@@ -134,20 +90,17 @@ impl State {
         if let Some(rec) = self.rec.as_ref() {
             let t0 = Instant::now();
             let before = crate::stt::Usage::now();
-            let text = rec.transcribe(&self.speech);
-            let ms = t0.elapsed().as_millis();
+            let samples = self.speech.buffered();
+            let (text, split_ms) = self.speech.decode(rec);
+            let ms = t0.elapsed().as_millis() - split_ms;
             // "slow" marks the stalls: what the process used across one says what it waited on
-            let slow = if ms > 3 * crate::stt::expected_ms(self.speech.len()) { " slow" } else { "" };
-            log::info!("chunk: {:.1}s audio decoded in {ms}ms{slow}{}", self.speech.len() as f32 / 16_000.0, before.spent());
+            let slow = if ms > 3 * crate::stt::expected_ms(samples) { " slow" } else { "" };
+            log::info!("chunk: {:.1}s audio decoded in {ms}ms{slow}{}", samples as f32 / 16_000.0, before.spent());
             // mid-recording, at a pause: this text replaces the preview's words for the stretch
             if self.recording {
-                self.tell_preview(PreviewCmd::Commit(text.clone()));
-            }
-            if !text.is_empty() {
-                self.texts.push(text);
+                self.tell_preview(PreviewCmd::Commit(text));
             }
         }
-        self.speech.clear();
     }
 
     fn start(&mut self) {
@@ -166,8 +119,6 @@ impl State {
             thread::spawn(|| crate::caret::field_text().map(|t| context::screen_words(&t)).unwrap_or_default())
         });
         self.speech.clear();
-        self.speech_samples = 0;
-        self.texts.clear();
         self.recording = true;
     }
 
@@ -181,9 +132,8 @@ impl State {
         let Some(vad) = self.vad.as_mut() else { return };
         let segs = vad.push(&chunk);
         let quiet = vad.quiet_samples();
-        let last = self.collect_segments(segs);
-        // chunk_ready judges the segment that just ended, so it waits for one to arrive
-        if pause_ready(self.speech.len(), quiet) || (last > 0 && chunk_ready(self.speech.len(), last)) {
+        let last = self.speech.add(segs);
+        if self.speech.ready(quiet, last) {
             self.decode_chunk();
         }
     }
@@ -201,7 +151,7 @@ impl State {
         let tail = audio_after_release(picked_up.duration_since(released));
         let quiet_ms = self.vad.as_ref().map_or(0, |v| v.voice_ended(tail) / 16);
         let segs = self.vad.as_mut().map(|v| v.flush()).unwrap_or_default();
-        self.collect_segments(segs);
+        self.speech.add(segs);
         // Both are Accessibility round trips to the app in front, so they run while the speech
         // decodes. Read at release: the profile belongs to the window that receives the text.
         // An edit pastes over the selection and needs neither.
@@ -220,13 +170,12 @@ impl State {
             })
         });
         self.last_used = Instant::now();
-        let tail_secs = self.speech.len() as f32 / 16_000.0;
-        if self.speech_samples >= MIN_SPEECH_SAMPLES && !self.speech.is_empty() {
+        let tail_secs = self.speech.buffered() as f32 / 16_000.0;
+        if self.speech.speech_samples() >= MIN_SPEECH_SAMPLES && self.speech.buffered() > 0 {
             self.decode_chunk();
         }
         let decoded = Instant::now();
-        let raw = std::mem::take(&mut self.texts).join(" ");
-        self.speech.clear();
+        let raw = self.speech.take_text();
         if raw.is_empty() {
             let _ = self.tx.send(PipelineMsg::Done(Entry { raw: String::new(), cleaned: String::new(), inject: None, at: Instant::now() }));
             return;
@@ -311,8 +260,6 @@ impl State {
         self.screen = None;
         self.tell_preview(PreviewCmd::Stop);
         self.speech.clear();
-        self.speech_samples = 0;
-        self.texts.clear();
         if let Some(v) = self.vad.as_mut() {
             v.reset();
         }
@@ -339,7 +286,7 @@ pub fn spawn(
     thread::Builder::new()
         .name("pipeline".into())
         .spawn(move || {
-            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: vec![], speech_samples: 0, texts: vec![], recording: false, last_used: Instant::now(), preview, screen: None };
+            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: Dictation::default(), recording: false, last_used: Instant::now(), preview, screen: None };
             // Spec § Error handling: a panic is logged and the loop restarts; the tray survives.
             loop {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut st, &rx)));
@@ -378,40 +325,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn short_recordings_are_never_chunked() {
-        assert!(!chunk_ready(16_000 * 19, 16_000 * 2));
-    }
-
-    #[test]
-    fn long_buffer_chunks_at_a_natural_pause() {
-        assert!(chunk_ready(16_000 * 25, 16_000 * 6));
-    }
-
-    #[test]
-    fn force_split_segment_does_not_end_a_chunk() {
-        assert!(!chunk_ready(16_000 * 25, 16_000 * 15));
-    }
-
-    #[test]
-    fn long_pause_decodes_what_is_buffered() {
-        assert!(pause_ready(16_000 * 5, LONG_PAUSE));
-    }
-
-    #[test]
-    fn short_pause_keeps_buffering() {
-        assert!(!pause_ready(16_000 * 5, 16_000 * 6 / 10));
-        // a hesitation mid-sentence: decoding here would end the sentence with a period
-        assert!(!pause_ready(16_000 * 5, 16_000 * 12 / 10));
-    }
-
-    #[test]
     fn a_stop_that_waited_behind_a_decode_still_has_only_the_tail_after_release() {
         assert_eq!(audio_after_release(Duration::from_millis(4_184)), 1_600);
         assert_eq!(audio_after_release(Duration::from_millis(40)), 640);
-    }
-
-    #[test]
-    fn short_fragment_waits_for_more_speech() {
-        assert!(!pause_ready(16_000 * 2, 16_000 * 2));
     }
 }

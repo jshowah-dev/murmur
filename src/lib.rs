@@ -3,6 +3,7 @@ pub mod cleanup;
 pub mod config;
 pub mod context;
 pub mod corpus;
+pub mod dictation;
 pub mod dictionary;
 pub mod dictionary_edit;
 pub mod email;
