@@ -74,9 +74,37 @@ pub fn paired(a: &str, b: &str) -> bool {
     PAIRS.iter().any(|p| (a.eq_ignore_ascii_case(p.name) && b.eq_ignore_ascii_case(p.word)) || (a.eq_ignore_ascii_case(p.word) && b.eq_ignore_ascii_case(p.name)))
 }
 
+/// Two-word mishearings of compound names where both words are common/paired:
+/// "Claude Flair" / "cloud flare" -> "Cloudflare".
+fn join_compounds(tokens: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if i + 1 < tokens.len() {
+            let a = tokens[i];
+            let b = tokens[i + 1];
+            let a_core = core(a);
+            let b_core = core(b);
+            if !ends_clause(a) && matches!(a_core.as_str(), "claude" | "cloud") && matches!(b_core.as_str(), "flair" | "flare") {
+                let lead = &a[..a.find(char::is_alphanumeric).unwrap_or(a.len())];
+                let b_end = b.char_indices().rev().find(|(_, c)| c.is_alphanumeric()).map_or(0, |(idx, c)| idx + c.len_utf8());
+                let trail = &b[b_end..];
+                out.push(format!("{lead}Cloudflare{trail}"));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(tokens[i].to_string());
+        i += 1;
+    }
+    out
+}
+
 /// `text` with each pair word spelled the way its neighbours say it was meant.
 pub fn apply(text: &str) -> String {
-    let tokens: Vec<&str> = text.split(' ').collect();
+    let raw_tokens: Vec<&str> = text.split(' ').collect();
+    let merged = join_compounds(&raw_tokens);
+    let tokens: Vec<&str> = merged.iter().map(String::as_str).collect();
     (0..tokens.len()).map(|i| decide(&tokens, i).unwrap_or_else(|| tokens[i].to_string())).collect::<Vec<_>>().join(" ")
 }
 
@@ -221,5 +249,12 @@ mod tests {
         assert!(paired("Claude", "cloud"));
         assert!(paired("CLOUD", "claude"));
         assert!(!paired("cloud", "crowd"));
+    }
+
+    #[test]
+    fn claude_flair_and_cloud_flare_become_cloudflare() {
+        // Jeff's corpus: "I meant Claude Flair."
+        assert_eq!(apply("I meant Claude Flair."), "I meant Cloudflare.");
+        assert_eq!(apply("deploy it to cloud flare"), "deploy it to Cloudflare");
     }
 }

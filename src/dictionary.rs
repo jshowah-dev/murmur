@@ -56,6 +56,28 @@ fn split_token(tok: &str) -> (&str, &str, &str) {
     (&tok[..start], &tok[start..end], &tok[end..])
 }
 
+/// Append an inflectional suffix without doubling a final 'e' ("Dictate" + "es" -> "Dictates").
+fn append_suffix(written: &str, suffix: &str) -> String {
+    if suffix.eq_ignore_ascii_case("es") && written.ends_with(['e', 'E']) {
+        format!("{written}{}", &suffix[1..])
+    } else {
+        format!("{written}{suffix}")
+    }
+}
+
+/// True when `a` and `b` are just inflectional/derivational variants of the same English word
+/// ("prune"/"Pruned", "hook"/"Hooks", "artifact"/"Artifacts", "scriptural"/"Scripture") rather
+/// than a misheard proper name ("benaja"/"Vanaja", "Shawa"/"Showah").
+fn is_word_inflection(heard: &str, screen: &str) -> bool {
+    const SUFFIXES: &[&str] = &["s", "es", "d", "ed", "ing", "er", "est", "ly", "al"];
+    let h = heard.to_ascii_lowercase();
+    let s = screen.to_ascii_lowercase();
+    let adds_suffix = |base: &str, longer: &str| {
+        longer.strip_prefix(base).is_some_and(|rest| SUFFIXES.contains(&rest))
+            || base.strip_suffix('e').is_some_and(|stem| longer.strip_prefix(stem).is_some_and(|rest| SUFFIXES.contains(&rest)))
+    };
+    adds_suffix(&h, &s) || adds_suffix(&s, &h)
+}
 /// Strip a plural/possessive suffix; returns (stem, suffix).
 fn strip_suffix(core: &str) -> (&str, &str) {
     let lower = core.to_ascii_lowercase();
@@ -200,13 +222,18 @@ impl Dictionary {
     /// common words and acronyms are never changed.
     fn screen_lookup(&self, core: &str) -> Option<&str> {
         let n = core.chars().count();
-        if n < 3 || phonetic::is_common(core) || !core.chars().all(|c| c.is_alphabetic() || c == '\'') || core.chars().all(|c| c.is_uppercase()) {
+        // Contractions ("can't" -> "Carnet") are never misheard proper names; possessives already
+        // had "'s" stripped into `stem` before calling this.
+        if n < 3 || core.contains('\'') || phonetic::is_common(core) || !core.chars().all(char::is_alphabetic) || core.chars().all(char::is_uppercase) {
             return None;
         }
         if let Some(w) = self.screen.iter().find(|w| w.eq_ignore_ascii_case(core)) {
             return Some(w);
         }
-        self.screen.iter().map(String::as_str).find(|w| w.chars().count().abs_diff(n) <= 1 && phonetic::spelled_close(w, core))
+        self.screen
+            .iter()
+            .map(String::as_str)
+            .find(|w| w.chars().count().abs_diff(n) <= 1 && !is_word_inflection(core, w) && phonetic::spelled_near_name(w, core))
     }
 
     pub fn apply(&self, text: &str) -> String {
@@ -235,7 +262,7 @@ impl Dictionary {
                 };
                 if let Some(suffix) = suffix {
                     let (lead, _, _) = split_token(tokens[i]);
-                    out.push(format!("{lead}{written}{suffix}{trail}"));
+                    out.push(format!("{lead}{}{trail}", append_suffix(written, suffix)));
                     i += n;
                     continue 'outer;
                 }
@@ -250,7 +277,7 @@ impl Dictionary {
                 .or_else(|| self.screen_lookup(core).map(|w| (w, "")))
                 .or_else(|| self.screen_lookup(stem).map(|w| (w, suffix)));
             if let Some((written, suffix)) = found {
-                out.push(format!("{lead}{written}{suffix}{trail}"));
+                out.push(format!("{lead}{}{trail}", append_suffix(written, suffix)));
             } else {
                 out.push(tokens[i].to_string());
             }
@@ -748,5 +775,26 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert_eq!(f.refresh(&shared), None);
         assert_eq!(shared.lock().unwrap().terms.len(), 3);
+    }
+
+    #[test]
+    fn screen_words_do_not_corrupt_contractions_or_regular_words() {
+        // Jeff's corpus, 2026-12-06: "can't" -> "Carnet", "prune" -> "Pruned",
+        // "artifact" -> "Artifacts", "hook" -> "Hooks", "scriptural" -> "Scripture",
+        // "repeating" -> "Replying"
+        let d = on_screen(&["Carnet", "Pruned", "Hooks", "Artifacts", "Scripture", "Replying"]);
+        assert_eq!(d.apply("I can't remember where the documents are kept."), "I can't remember where the documents are kept.");
+        assert_eq!(d.apply("Please prune any branches that have been merged."), "Please prune any branches that have been merged.");
+        assert_eq!(d.apply("create an artifact of how we did this audit."), "create an artifact of how we did this audit.");
+        assert_eq!(d.apply("whether it's a hook or a plugin"), "whether it's a hook or a plugin");
+        assert_eq!(d.apply("link the quotes to a scriptural truth"), "link the quotes to a scriptural truth");
+        assert_eq!(d.apply("I'm kind of repeating what others have said."), "I'm kind of repeating what others have said.");
+    }
+
+    #[test]
+    fn suffix_on_term_ending_in_e_does_not_double_e() {
+        // Jeff's corpus: Term "Dictate" (spoken "dictat") turned "dictates" into "Dictatees"
+        let d = Dictionary::from_terms(vec![Term { written: "Dictate".into(), spoken: vec!["dictat".into()], phonetic: true }]);
+        assert_eq!(d.apply("my app dictates well"), "my app Dictates well");
     }
 }

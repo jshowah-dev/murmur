@@ -61,6 +61,10 @@ pub struct Config {
     /// Keep every dictation's heard and pasted text, and your fix-last corrections, in
     /// corpus.jsonl beside this file, to measure accuracy on your own speech. Stays on this machine.
     pub keep_corpus: bool,
+    /// Write small numbers (1–9) as digits in counts and labels ("step 1", "2 branches", "1 year"),
+    /// while keeping "one" spelled out when it's a pronoun or prose determiner ("this one",
+    /// "one continuous sentence", "one of the"). false = keep single-word numbers under 10 as words.
+    pub small_numbers_as_digits: bool,
 }
 
 impl Default for Config {
@@ -90,6 +94,7 @@ impl Default for Config {
             rewrite_url: "http://localhost:11434/v1".into(),
             rewrite_model: "gemma3:4b".into(),
             keep_corpus: false,
+            small_numbers_as_digits: false,
         }
     }
 }

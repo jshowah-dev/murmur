@@ -56,6 +56,16 @@ pub fn spelled_close(a: &str, b: &str) -> bool {
     levenshtein(&la, &lb) * 3 <= max
 }
 
+/// Tight edit distance for fuzzy screen-name matching: at most 2 edits and <= 1/3 of length
+/// ("benaja"/"Vanaja", "Shawa"/"Showah"), blocking 3-edit long-word collisions ("repeating"/"Replying").
+pub fn spelled_near_name(a: &str, b: &str) -> bool {
+    let la = a.to_ascii_lowercase();
+    let lb = b.to_ascii_lowercase();
+    let dist = levenshtein(&la, &lb);
+    let max = la.chars().count().max(lb.chars().count()).max(1);
+    dist <= 2 && dist * 3 <= max
+}
+
 /// Spec rule: Metaphone keys equal, or normalised Levenshtein <= 0.5.
 pub fn similar(a: &str, b: &str) -> bool {
     let (ka, kb) = (key(a), key(b));

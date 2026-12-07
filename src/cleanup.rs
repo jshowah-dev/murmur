@@ -258,12 +258,130 @@ fn mark_questions(text: &str) -> String {
         if ch == '\n' || (matches!(ch, '.' | '!' | '?') && at_end) {
             let sentence = &text[start..i];
             out.push_str(sentence);
-            out.push(if ch == '.' && is_question(sentence) { '?' } else { ch });
+            // Don't turn the final dot of an ellipsis ("get...") into "..?"
+            out.push(if ch == '.' && !sentence.ends_with('.') && is_question(sentence) { '?' } else { ch });
             start = i + ch.len_utf8();
         }
     }
     out.push_str(&text[start..]);
     out
+}
+
+/// Abbreviations whose trailing period never marks a sentence boundary.
+const ABBREVS: &[&str] = &["mr", "mrs", "ms", "dr", "prof", "vs", "etc", "st", "eg", "ie", "e.g", "i.e", "no"];
+
+/// Prepositions and subordinators that frequently open a trailing fragment split off by a brief pause
+/// (e.g. "...more secure for now. As step one,", "...daylight is coming. With hope as you make...,").
+const FRAGMENT_OPENERS: &[&str] = &[
+    "as", "for", "with", "without", "in", "on", "at", "to", "from", "by", "of", "into", "onto", "through", "during",
+    "including", "especially", "regarding", "like", "instead", "due", "per", "via", "after", "before", "until", "since",
+    "between", "against", "about", "around", "across", "along", "among", "beyond", "within", "toward", "towards",
+];
+
+/// Auxiliaries/verbs that signal a finite clause rather than a verbless trailing fragment.
+const FINITE_MARKERS: &[&str] = &[
+    "is", "am", "are", "was", "were", "be", "been", "has", "have", "had", "do", "does", "did", "will", "would",
+    "shall", "should", "can", "could", "may", "might", "must",
+];
+
+fn ends_single_sentence_mark(tok: &str) -> Option<char> {
+    let last = tok.chars().next_back()?;
+    if !matches!(last, '.' | '?' | '!') {
+        return None;
+    }
+    if last == '.' {
+        if tok.ends_with("..") {
+            return None;
+        }
+        let stem = tok.trim_end_matches('.').to_ascii_lowercase();
+        if ABBREVS.contains(&stem.as_str()) {
+            return None;
+        }
+    }
+    Some(last)
+}
+
+fn lower_first(tok: &str) -> String {
+    let core = tok.trim_matches(|c: char| !c.is_alphanumeric());
+    // Keep "I" and all-caps acronyms ("SQL", "BAJ") as cased.
+    if core == "I" || (core.len() > 1 && core.chars().all(|c| !c.is_alphabetic() || c.is_uppercase())) {
+        return tok.to_string();
+    }
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(c) if c.is_uppercase() => c.to_lowercase().chain(chars).collect(),
+        _ => tok.to_string(),
+    }
+}
+
+/// Mends obvious mid-sentence punctuation splits emitted by the speech model before `apply_punctuation`
+/// and `tidy` run:
+/// 1. A sentence-end mark (".", "?", "!") followed directly by a lowercase word ("orchestrator? to pick up",
+///    "the app. as being"): drop the stray mark (moving "?" to the next sentence end).
+/// 2. A trailing verbless prepositional/adverbial fragment split off at the end of an utterance
+///    ("...for now. As step one,", "...daylight is coming. With hope as you make this journey,"): join it
+///    back into one sentence.
+/// 3. A stray trailing comma at the end of a multi-word dictation becomes a period.
+fn mend_splits(text: &str) -> String {
+    let mut tokens: Vec<String> = text.split(' ').filter(|t| !t.is_empty()).map(String::from).collect();
+    if tokens.len() < 2 {
+        return text.to_string();
+    }
+    // Pass 1: sentence-end mark followed by a lowercase word.
+    let mut carried_question = false;
+    for i in 0..tokens.len() {
+        let next_lower = tokens.get(i + 1).and_then(|n| n.chars().next()).is_some_and(char::is_lowercase);
+        if next_lower {
+            if let Some(mark) = ends_single_sentence_mark(&tokens[i]) {
+                tokens[i].pop();
+                if mark == '?' {
+                    carried_question = true;
+                }
+                continue;
+            }
+        }
+        if carried_question {
+            if let Some(mark) = ends_single_sentence_mark(&tokens[i]) {
+                if mark == '.' {
+                    tokens[i].pop();
+                    tokens[i].push('?');
+                }
+                carried_question = false;
+            }
+        }
+    }
+    // Pass 2: trailing prepositional fragment split off by a premature period.
+    if let Some(split_idx) = (0..tokens.len().saturating_sub(2)).rev().find(|&i| ends_single_sentence_mark(&tokens[i]) == Some('.')) {
+        let prev_start = (0..split_idx).rev().find(|&j| ends_single_sentence_mark(&tokens[j]).is_some()).map_or(0, |j| j + 1);
+        let prev_words = split_idx + 1 - prev_start;
+        let tail = &tokens[split_idx + 1..];
+        let opener = FRAGMENT_OPENERS.contains(&bare(&tail[0]).as_str());
+        let no_later_break = tail[..tail.len() - 1].iter().all(|t| ends_single_sentence_mark(t).is_none());
+        if prev_words >= 4 && tail.len() >= 2 && opener && no_later_break {
+            let dangling_comma = tail.last().is_some_and(|t| t.ends_with(','));
+            let has_internal_pause = tail[..tail.len() - 1].iter().any(|t| t.ends_with([',', ';', ':']));
+            let ends_question_or_excl = tail.last().is_some_and(|t| t.ends_with(['?', '!']));
+            let has_finite = tail.iter().any(|t| {
+                let w = bare(&t.replace('\u{2019}', "'"));
+                FINITE_MARKERS.contains(&w.as_str()) || t.contains(['\'', '\u{2019}'])
+            });
+            let short_verbless = tail.len() <= 5 && !has_internal_pause && !ends_question_or_excl && !has_finite;
+            if dangling_comma || short_verbless {
+                tokens[split_idx].pop();
+                tokens[split_idx + 1] = lower_first(&tokens[split_idx + 1]);
+            }
+        }
+    }
+    // Pass 3: a dangling comma at the very end of a multi-word dictation becomes a period.
+    if tokens.len() >= 5 {
+        if let Some(last) = tokens.last_mut() {
+            if last.ends_with(',') && last.len() > 1 {
+                last.pop();
+                last.push('.');
+            }
+        }
+    }
+    tokens.join(" ")
 }
 
 /// Lowercased token with STT punctuation stripped, so "New" / "line." match command words.
@@ -824,9 +942,30 @@ const COUNTED: &[&str] = &[
     "time", "times", "percent", "or", "to",
 ];
 
-/// The model sometimes writes "everyone" as "every 1": after "every", "any", "some" or "no", a bare
-/// "1" is the pronoun ("everyone", "no one"), or "one" before "of" ("every one of them"), unless
-/// what follows counts it ("every 1 hour").
+/// Determiners and adjectives after which a bare digit "1" is the pronoun "one" ("this 1" -> "this one").
+const PRONOUN_BEFORE_ONE: &[&str] = &[
+    "this", "that", "which", "another", "either", "neither", "such", "only", "other", "same", "new", "good", "bad", "old", "big",
+    "small", "right", "wrong", "last", "next", "first", "best", "real", "main", "whole", "single",
+];
+
+/// Nouns after which "one" is a label/identifier and should be a digit when `small_numbers_as_digits` is on
+/// ("step 1", "part 1", "wave 1", "number 1").
+const LABEL_BEFORE_ONE: &[&str] = &[
+    "step", "part", "phase", "wave", "number", "no", "option", "item", "point", "level", "tier", "stage", "version", "v",
+    "chapter", "section", "page", "line", "row", "column", "col", "day", "week", "month", "year", "round", "sprint", "release",
+    "build", "priority", "p", "rule", "case", "issue", "ticket", "task", "test", "check", "tab", "slot", "group", "type",
+    "class", "grade", "track", "node", "port", "box", "room", "floor", "gate", "lane", "model", "plan", "list", "attempt", "pass",
+];
+
+/// Units after "one" that signal a numeric quantity when `small_numbers_as_digits` is on ("1 year", "1 hour").
+const UNITS_AFTER_ONE: &[&str] = &[
+    "second", "seconds", "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks", "month", "months", "year", "years",
+    "percent", "dollar", "dollars", "cent", "cents", "mile", "miles", "foot", "feet", "inch", "inches", "meter", "meters",
+    "km", "lb", "lbs", "kg", "oz", "gb", "mb", "kb", "tb", "ms", "px", "hz", "bit", "bits", "byte", "bytes", "k", "m", "b",
+];
+
+/// The model sometimes writes "everyone" as "every 1" or pronouns as "this 1" / "1 of the":
+/// restore "one" (or compound "everyone", "anyone", "someone") where context is clearly pronominal.
 fn join_pronouns(text: &str) -> String {
     let tokens: Vec<&str> = text.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
@@ -843,6 +982,27 @@ fn join_pronouns(text: &str) -> String {
             out.push(format!("{tok}{}{trail}", if joined { "one" } else { " one" }));
             i += 2;
             continue;
+        }
+        // Standalone bare "1" in unmistakable pronoun/idiom position ("this 1", "1 of the", "1 at a time")
+        let cur_trail = tok.trim_start_matches('1');
+        let cur_bare_one = tok.starts_with('1') && tok.len() - cur_trail.len() == 1 && cur_trail.chars().all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+        if cur_bare_one {
+            let prev_tok = out.last().map(String::as_str);
+            let prev_runs_on = prev_tok.is_some_and(|p| !p.ends_with(['.', ',', ';', ':', '!', '?']));
+            let prev_w = prev_tok.filter(|_| prev_runs_on).map(bare);
+            let after1 = if cur_trail.is_empty() { tokens.get(i + 1).map(|t| bare(t)) } else { None };
+            let after2 = if cur_trail.is_empty() { tokens.get(i + 2).map(|t| bare(t)) } else { None };
+            let after3 = if cur_trail.is_empty() { tokens.get(i + 3).map(|t| bare(t)) } else { None };
+            let is_counted = after1.as_deref().is_some_and(|n| COUNTED.contains(&n) || n.starts_with(|c: char| c.is_ascii_digit()));
+            let after_pronoun = prev_w.as_deref().is_some_and(|p| PRONOUN_BEFORE_ONE.contains(&p)) && !is_counted;
+            let one_of = after1.as_deref() == Some("of") && prev_w.as_deref().is_none_or(|p| !LABEL_BEFORE_ONE.contains(&p));
+            let one_at_a_time = after1.as_deref() == Some("at") && after2.as_deref() == Some("a") && after3.as_deref() == Some("time");
+            let one_continuous = after1.as_deref() == Some("continuous");
+            if after_pronoun || one_of || one_at_a_time || one_continuous {
+                out.push(format!("one{cur_trail}"));
+                i += 1;
+                continue;
+            }
         }
         out.push(tok.to_string());
         i += 1;
@@ -873,11 +1033,50 @@ fn join_quarters(text: &str) -> String {
     out.join(" ")
 }
 
+/// True when spoken "one" sits in a clearly numeric context (label, measurement unit, or numeric
+/// list/range) and should become "1" when `small_numbers_as_digits` is enabled.
+fn one_wants_digit(tokens: &[&str], out: &[String], i: usize, run_len: usize, trail: &str) -> bool {
+    let prev_tok = out.last().map(String::as_str);
+    let prev_runs_on = prev_tok.is_some_and(|p| !p.ends_with(['.', ',', ';', ':', '!', '?']));
+    let prev = prev_tok.filter(|_| prev_runs_on).map(bare);
+    let next = tokens.get(i + run_len).filter(|_| trail.is_empty()).map(|t| bare(t));
+    let next2 = tokens.get(i + run_len + 1).filter(|_| trail.is_empty()).map(|t| bare(t));
+
+    // "step 1", "part 1:", "wave 1", "number 1"
+    if prev.as_deref().is_some_and(|p| LABEL_BEFORE_ONE.contains(&p)) {
+        return true;
+    }
+    // "1 year", "1 hour" (but keep idiom "give me one second")
+    if let Some(n) = next.as_deref() {
+        if UNITS_AFTER_ONE.contains(&n) {
+            if n == "second" && prev.as_deref().is_some_and(|p| matches!(p, "me" | "just" | "wait" | "hold")) {
+                return false;
+            }
+            return true;
+        }
+    }
+    // Numeric coordination/range: "1 and 2", "1 or 2", "1 to 3", "1, 2"
+    let is_num = |w: &str| number(w).is_some() || (!w.is_empty() && w.chars().all(|c| c.is_ascii_digit()));
+    if next.as_deref().is_some_and(|n| matches!(n, "and" | "or" | "to" | "through" | "thru"))
+        && next2.as_deref().is_some_and(is_num)
+    {
+        return true;
+    }
+    if trail == "," && tokens.get(i + run_len).is_some_and(|t| is_num(&bare(t))) {
+        return true;
+    }
+    if prev.as_deref().is_some_and(|p| matches!(p, "plus" | "minus" | "times" | "equals")) {
+        return true;
+    }
+    false
+}
+
 /// Numbers the speech model wrote as words come out as digits: "twenty twenty 7" → "2027",
 /// "two hundred and fifty" → "250", "twenty-first" → "21st". A single word under
-/// ten stays a word ("one thing", "the second time") unless a digit is needed: "five percent",
-/// "five point two".
-fn words_to_digits(text: &str) -> String {
+/// ten stays a word ("one thing", "the second time") unless a digit is needed ("five percent",
+/// "five point two"), or `small_digits` is on (where 2–9 become digits and "one" becomes "1" in
+/// numeric/label contexts while staying "one" as a pronoun or prose determiner).
+fn words_to_digits(text: &str, small_digits: bool) -> String {
     let tokens: Vec<&str> = text.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -924,7 +1123,10 @@ fn words_to_digits(text: &str) -> String {
         // "five percent", "five point two"; not "one point I want to make"
         let needs_digit = next.as_deref() == Some("percent")
             || next.as_deref() == Some("point") && tokens.get(i + run.len + 1).is_some_and(|t| digit(&bare(t)));
-        if run.small_word && !needs_digit {
+        let small_as_digit = small_digits
+            && !run.ordinal
+            && ((2..=9).contains(&run.value) || (run.value == 1 && one_wants_digit(&tokens, &out, i, run.len, &run.trail)));
+        if run.small_word && !needs_digit && !small_as_digit {
             out.push(tokens[i].to_string());
             i += 1;
             continue;
@@ -991,7 +1193,11 @@ fn apply_punctuation(text: &str) -> String {
 }
 
 pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, profile: Profile) -> String {
-    let mut s = strip_fillers(text, &cfg.fillers);
+    // before strip_fillers, so a sentence-opening filler ("I think. Uh set a reminder.") doesn't
+    // leave a lowercase word after "." that looks like a mid-sentence split, and before
+    // apply_punctuation so an explicit "full stop" keeps its sentence break
+    let mut s = mend_splits(text);
+    s = strip_fillers(&s, &cfg.fillers);
     if cfg.spoken_commands {
         s = drop_scratched(&s);
     }
@@ -1008,7 +1214,11 @@ pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, p
         s = apply_punctuation(&s);
     }
     // before the dictionary too, so a sound-alike term cannot take "dot" or "dash"
-    s = apply_symbols(&join_clock(&join_decimals(&join_pronouns(&words_to_digits(&join_dates(&join_quarters(&s)))))), &cfg.symbols, profile);
+    s = apply_symbols(
+        &join_clock(&join_decimals(&join_pronouns(&words_to_digits(&join_dates(&join_quarters(&s)), cfg.small_numbers_as_digits)))),
+        &cfg.symbols,
+        profile,
+    );
     s = dict.apply(&s);
     // after the dictionary, so a swap there ("claude" → "cloud") can't overrule the context
     s = crate::homophones::apply(&s);
@@ -1656,6 +1866,96 @@ Jeff"
         let (d, _) = bare_env();
         for s in ["the Dach dictionary", "a dachs dog", "the kubectl command", "a coin counter", "the glee club", "a dairy truck", "put sh in the dictionary", "the dach, sh dictionary"] {
             assert_eq!(super::drop_stutters(s, &d), s);
+        }
+    }
+
+    /// Jeff's dictations, 2026-12-06: brief pause split ". As step one," into a new sentence,
+    /// and "one" in prose ("one continuous sentence") must stay a word while "step 1" becomes a digit.
+    #[test]
+    fn jeffs_as_step_1_and_one_context_sentences_come_out_right() {
+        let (d, mut c) = bare_env();
+        c.small_numbers_as_digits = true;
+        assert_eq!(
+            clean("Let's just move the existing credentials to a new location that's more secure for now. As step one,", &d, &Snippets::default(), &c),
+            "Let's just move the existing credentials to a new location that's more secure for now as step 1."
+        );
+        assert_eq!(
+            clean("I've seen this a couple of times in just the last few minutes. That should have been one continuous sentence.", &d, &Snippets::default(), &c),
+            "I've seen this a couple of times in just the last few minutes. That should have been one continuous sentence."
+        );
+        assert_eq!(
+            clean("Also, I would rather have the number displayed rather than the word in most cases, but in this case it's plain to see that one should be spelled out in this context.", &d, &Snippets::default(), &c),
+            "Also, I would rather have the number displayed rather than the word in most cases, but in this case it's plain to see that one should be spelled out in this context."
+        );
+        assert_eq!(
+            clean("Please give me a clean SQL file where I can run everything in one pass.", &d, &Snippets::default(), &c),
+            "Please give me a clean SQL file where I can run everything in one pass."
+        );
+        assert_eq!(
+            clean("We need to pick one of the two.", &d, &Snippets::default(), &c),
+            "We need to pick one of the 2."
+        );
+        assert_eq!(
+            clean("Proceed with one and two, please.", &d, &Snippets::default(), &c),
+            "Proceed with 1 and 2, please."
+        );
+        assert_eq!(
+            clean("Yes, I have at least one year. Maybe two, maybe more.", &d, &Snippets::default(), &c),
+            "Yes, I have at least 1 year. Maybe 2, maybe more."
+        );
+        assert_eq!(
+            clean("Do you want to continue in this session or do we need a new one?", &d, &Snippets::default(), &c),
+            "Do you want to continue in this session or do we need a new one?"
+        );
+        assert_eq!(
+            clean("We can work through these one at a time.", &d, &Snippets::default(), &c),
+            "We can work through these one at a time."
+        );
+        assert_eq!(
+            clean("So can we park this one until Monday?", &d, &Snippets::default(), &c),
+            "So can we park this one until Monday?"
+        );
+        assert_eq!(
+            clean("Tell me what to do for C2 wave one.", &d, &Snippets::default(), &c),
+            "Tell me what to do for C2 wave 1."
+        );
+        assert_eq!(
+            clean("Let's start with part one: the website itself.", &d, &Snippets::default(), &c),
+            "Let's start with part 1: the website itself."
+        );
+    }
+
+    /// Jeff's dictations, 2026-12-06: mid-sentence split with lowercase continuation and trailing fragments.
+    #[test]
+    fn jeffs_mid_sentence_splits_and_ellipsis_come_out_right() {
+        let (d, c) = bare_env();
+        assert_eq!(
+            clean("Should we start a new master orchestrator? to pick up the remaining Jira items.", &d, &Snippets::default(), &c),
+            "Should we start a new master orchestrator to pick up the remaining Jira items?"
+        );
+        assert_eq!(
+            clean("Really separating the app. as being professional and polished,", &d, &Snippets::default(), &c),
+            "Really separating the app as being professional and polished."
+        );
+        assert_eq!(
+            clean("Before dawn is the darkest, but daylight is coming. With hope as you make this journey and improve your mind and heart,", &d, &Snippets::default(), &c),
+            "Before dawn is the darkest, but daylight is coming with hope as you make this journey and improve your mind and heart."
+        );
+        assert_eq!(
+            clean("So do we need a QA build now or can we let new issues get...", &d, &Snippets::default(), &c),
+            "So do we need a QA build now or can we let new issues get..."
+        );
+        // Real two-sentence utterances starting with a preposition + main clause stay separate,
+        // and a sentence-opening filler ("I think. Uh set a reminder.") must keep its period.
+        for (said, want) in [
+            ("We shipped the fix. As step 1, we should monitor the logs.", "We shipped the fix. As step 1, we should monitor the logs."),
+            ("We shipped the fix. As expected, latency dropped.", "We shipped the fix. As expected, latency dropped."),
+            ("Done. For now, let's leave it alone.", "Done. For now, let's leave it alone."),
+            ("Let's wait until Monday. With the new release out, things will settle.", "Let's wait until Monday. With the new release out, things will settle."),
+            ("I've already got the forms filled out, I think. Uh set a reminder for Monday.", "I've already got the forms filled out, I think. Set a reminder for Monday."),
+            ("I think leaving it as is fine. Um what do you think?", "I think leaving it as is fine. What do you think?"),
+        ] {
+            assert_eq!(clean(said, &d, &Snippets::default(), &c), want, "{said}");
         }
     }
 }

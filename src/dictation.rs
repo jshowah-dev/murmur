@@ -93,9 +93,8 @@ impl Dictation {
         let mut split_ms = 0;
         if !text.is_empty() {
             let mut next = text.clone();
-            // a period before the split or a capital after it may be the model's, not the speaker's
-            let suspect = |p: &String| p.ends_with('.') || next.starts_with(char::is_uppercase);
-            if let Some(prev) = self.texts.last_mut().filter(|p| suspect(p) && !self.seam_tail.is_empty()) {
+            // a sentence end before the split or a capital after it may be the model's, not the speaker's
+            if let Some(prev) = self.texts.last_mut().filter(|p| suspect_seam(p, &next) && !self.seam_tail.is_empty()) {
                 let t0 = Instant::now();
                 let mut seam = self.seam_tail.clone();
                 seam.extend(std::iter::repeat_n(0.0, SEGMENT_GAP));
@@ -132,8 +131,35 @@ impl Dictation {
     }
 }
 
+/// True when a chunk split may have been punctuated or capitalised by the model rather than the speaker.
+fn suspect_seam(prev: &str, next: &str) -> bool {
+    prev.ends_with(['.', '?', '!']) || next.starts_with(char::is_uppercase)
+}
+
 fn bare(tok: &str) -> String {
     tok.chars().filter(|c| c.is_alphanumeric() || *c == '\'').flat_map(char::to_lowercase).collect()
+}
+
+/// Replaces the first sentence-ending '.' (not part of an ellipsis or word like "3.5") with '?'.
+fn move_question_mark(text: &str) -> String {
+    let bytes = text.as_bytes();
+    for (i, ch) in text.char_indices() {
+        if ch == '.' {
+            let prev_dot = i > 0 && bytes[i - 1] == b'.';
+            let next_byte = bytes.get(i + 1).copied();
+            let at_end = next_byte.is_none_or(|b| b.is_ascii_whitespace());
+            if !prev_dot && at_end {
+                let mut out = String::with_capacity(text.len());
+                out.push_str(&text[..i]);
+                out.push('?');
+                out.push_str(&text[i + 1..]);
+                return out;
+            }
+        } else if matches!(ch, '?' | '!') {
+            return text.to_string();
+        }
+    }
+    text.to_string()
 }
 
 /// `prev` and `next`, two chunks either side of a split, joined as one sentence when `heard`, the audio across the split decoded together, has no sentence end
@@ -153,13 +179,17 @@ pub fn join_seam(prev: &str, next: &str, heard: &str) -> Option<(String, String)
     }
     // the model's own mark at the split, a comma or nothing
     let mark = &end[end.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
-    let joined_prev = format!("{}{mark}", prev.trim_end_matches(['.', ',']));
-    let joined_next = if start.starts_with(char::is_lowercase) {
+    let was_question = prev.ends_with('?');
+    let joined_prev = format!("{}{mark}", prev.trim_end_matches(['.', '?', '!', ',']));
+    let mut joined_next = if start.starts_with(char::is_lowercase) {
         let mut c = next.chars();
         c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
     } else {
         next.to_string()
     };
+    if was_question {
+        joined_next = move_question_mark(&joined_next);
+    }
     Some((joined_prev, joined_next))
 }
 
@@ -259,5 +289,39 @@ mod tests {
     #[test]
     fn short_fragment_waits_for_more_speech() {
         assert!(!pause_ready(16_000 * 2, 16_000 * 2));
+    }
+
+    #[test]
+    fn a_question_mark_split_mid_sentence_joins_and_moves_the_mark() {
+        assert!(suspect_seam("Should we start a new master orchestrator?", "to pick up the remaining Jira items."));
+        assert!(suspect_seam("Wait!", "what happened."));
+        assert!(!suspect_seam("when it rained,", "we stayed in."));
+        // Jeff, 2026-12-06: pause after "orchestrator" produced "? to pick up..."
+        assert_eq!(
+            joined(
+                "Should we start a new master orchestrator?",
+                "to pick up the remaining Jira items.",
+                "new master orchestrator to pick up the remaining"
+            ),
+            Some("Should we start a new master orchestrator to pick up the remaining Jira items?".into())
+        );
+        // Jeff, 2026-12-06: pause after "against" produced "? three branches..."
+        assert_eq!(
+            joined(
+                "Can you give me a count of PRs merged against?",
+                "three branches in two repositories.",
+                "PRs merged against three branches in"
+            ),
+            Some("Can you give me a count of PRs merged against three branches in two repositories?".into())
+        );
+        // Multi-sentence continuation moves "?" only to the first sentence end.
+        assert_eq!(
+            joined(
+                "Should we start a new orchestrator?",
+                "to pick up the items. Thanks.",
+                "new orchestrator to pick up"
+            ),
+            Some("Should we start a new orchestrator to pick up the items? Thanks.".into())
+        );
     }
 }

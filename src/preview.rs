@@ -126,6 +126,12 @@ impl Composer {
         self.tail = text;
     }
 
+    /// Only the recent committed chunks, joined.
+    fn committed_raw(&self) -> String {
+        let recent = &self.committed[self.committed.len().saturating_sub(RECENT_CHUNKS)..];
+        recent.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+    }
+
     /// The text worth showing: the caption only has room for the end, and a hands-free
     /// dictation can run for minutes, so only the last chunks are cleaned and shown.
     pub fn raw(&self) -> String {
@@ -256,10 +262,23 @@ impl Stats {
     }
 }
 
-/// Sends the caption if it changed.
+/// Sends the caption if it changed. When committed chunks already end a sentence, clean the live
+/// tail separately so an unfinalized lowercase fragment doesn't drop the committed period.
 fn emit(text: &Composer, clean: &impl Fn(&str) -> String, sent: &mut String, out: &impl Fn(String)) {
-    let raw = text.raw();
-    let caption = if raw.is_empty() { String::new() } else { clean(&raw) };
+    let committed = text.committed_raw();
+    let caption = if !committed.is_empty() && !text.tail.is_empty() && committed.ends_with(['.', '?', '!']) {
+        let head = clean(&committed);
+        let tail = clean(&text.tail);
+        match (head.is_empty(), tail.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => head,
+            (true, false) => tail,
+            (false, false) => format!("{head} {tail}"),
+        }
+    } else {
+        let raw = text.raw();
+        if raw.is_empty() { String::new() } else { clean(&raw) }
+    };
     if caption != *sent {
         *sent = caption.clone();
         out(caption);
