@@ -17,10 +17,10 @@ path = "src/main.rs"
 [dependencies]
 sherpa-onnx = { version = "2.0.0", default-features = false, features = ["shared"] }
 cpal = "0.18"
-tray-icon = "0.27"
+tray-icon = "0.28"
 rphonetic = "4"
 similar = "3"
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "persistence"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "persistence"] }
 raw-window-handle = "0.6"
 toml = "1"
 serde = { version = "1", features = ["derive"] }
@@ -46,7 +46,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 block2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
