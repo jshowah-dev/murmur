@@ -379,7 +379,7 @@ pub fn char_before() -> Option<char> {
         if range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1).ok()? == 0 {
             return None;
         }
-        range.GetText(1).ok()?.to_string().chars().last()
+        range.GetText(1).ok()?.display().to_string().chars().last()
     }
 }
 
@@ -394,10 +394,10 @@ pub fn field_text() -> Option<String> {
             .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             .and_then(|tp| tp.DocumentRange())
             .and_then(|r| r.GetText(FIELD_TEXT_MAX as i32))
-            .map(|t| t.to_string());
+            .map(|t| t.display().to_string());
         match doc {
             Ok(t) if !t.trim().is_empty() => Some(t),
-            _ => el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue().ok().map(|v| v.to_string()),
+            _ => el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue().ok().map(|v| v.display().to_string()),
         }
     }
 }
