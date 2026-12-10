@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "murmur"
-version = "0.5.41"
+version = "0.5.42"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
