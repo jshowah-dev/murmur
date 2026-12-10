@@ -100,9 +100,37 @@ fn join_compounds(tokens: &[&str]) -> Vec<String> {
     out
 }
 
+/// "Fable V 2" / "Fable V two" -> "Fable 5.2": the speech model hears "five" as the letter V
+/// (Jeff, 2026-12-09). Only after a Claude model name and before a single digit, so a spoken
+/// "V" elsewhere stays.
+fn fix_model_versions(tokens: &[&str]) -> Vec<String> {
+    const MODELS: &[&str] = &["fable", "opus", "sonnet", "haiku"];
+    const DIGITS: &[&str] = &["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if i + 2 < tokens.len() && MODELS.contains(&core(tokens[i]).as_str()) && !ends_clause(tokens[i]) && tokens[i + 1] == "V" {
+            let d = core(tokens[i + 2]);
+            let digit = DIGITS.iter().position(|w| *w == d).or_else(|| d.parse::<usize>().ok().filter(|n| *n < 10));
+            if let Some(n) = digit {
+                let trail = &tokens[i + 2][tokens[i + 2].rfind(char::is_alphanumeric).map_or(0, |p| p + 1)..];
+                out.push(tokens[i].to_string());
+                out.push(format!("5.{n}{trail}"));
+                i += 3;
+                continue;
+            }
+        }
+        out.push(tokens[i].to_string());
+        i += 1;
+    }
+    out
+}
+
 /// `text` with each pair word spelled the way its neighbours say it was meant.
 pub fn apply(text: &str) -> String {
     let raw_tokens: Vec<&str> = text.split(' ').collect();
+    let versioned = fix_model_versions(&raw_tokens);
+    let raw_tokens: Vec<&str> = versioned.iter().map(String::as_str).collect();
     let merged = join_compounds(&raw_tokens);
     let tokens: Vec<&str> = merged.iter().map(String::as_str).collect();
     (0..tokens.len()).map(|i| decide(&tokens, i).unwrap_or_else(|| tokens[i].to_string())).collect::<Vec<_>>().join(" ")
@@ -256,5 +284,15 @@ mod tests {
         // Jeff's corpus: "I meant Claude Flair."
         assert_eq!(apply("I meant Claude Flair."), "I meant Cloudflare.");
         assert_eq!(apply("deploy it to cloud flare"), "deploy it to Cloudflare");
+    }
+
+    #[test]
+    fn a_v_after_a_model_name_is_five() {
+        assert_eq!(apply("use Fable V 2, please"), "use Fable 5.2, please");
+        assert_eq!(apply("use Fable V two."), "use Fable 5.2.");
+        assert_eq!(apply("Opus V 1 is out"), "Opus 5.1 is out");
+        assert_eq!(apply("Fable V is fast"), "Fable V is fast");
+        assert_eq!(apply("the V 2 chip"), "the V 2 chip");
+        assert_eq!(apply("Fable, V 2"), "Fable, V 2");
     }
 }

@@ -1958,4 +1958,14 @@ Jeff"
             assert_eq!(clean(said, &d, &Snippets::default(), &c), want, "{said}");
         }
     }
+
+    #[test]
+    fn jeffs_fable_v_two_sentence_comes_out_as_fable_5_2() {
+        // Jeff, 2026-12-09: the speech model heard "Fable 5.2" as "Fable V two"
+        let (d, mut c) = bare_env();
+        c.small_numbers_as_digits = true;
+        let said = "But if there is any functional question, just leave it as it is today and continue rather than stopping to ask me. Also, I want you to use the cheapest model and effort available to get the to get each security item mitigated. But if you need to use Fable V two, you have permission to do so during this audit. Don't wait and ask me.";
+        let want = "But if there is any functional question, just leave it as it is today and continue rather than stopping to ask me. Also, I want you to use the cheapest model and effort available to get the to get each security item mitigated. But if you need to use Fable 5.2, you have permission to do so during this audit. Don't wait and ask me.";
+        assert_eq!(clean(said, &d, &Snippets::default(), &c), want);
+    }
 }
