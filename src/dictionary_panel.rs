@@ -297,9 +297,6 @@ impl DictionaryPanel {
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
             self.save();
         }
-        let fresh = self.fresh;
-        let issues: Vec<Issue> =
-            edit::validate(&self.working).into_iter().filter(|x| !(Some(x.term) == fresh && x.spoken.is_none())).collect();
         // Panels, not nested rows: each takes its own share of the window, so the footer can't be
         // pushed off-screen by a long list. Order matters: top and bottom first, then the sides.
         let bare = |bottom: i8| Frame::new().inner_margin(Margin { left: 0, right: 0, top: 4, bottom });
@@ -312,8 +309,8 @@ impl DictionaryPanel {
                     self.settle = None;
                 }
                 let enter = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let nothing_found = !self.search.trim().is_empty() && edit::visible(&self.working, &self.search).is_empty();
-                if ui.button("+ New term").clicked() || (enter && nothing_found) {
+                let add_from_search = enter && !self.search.trim().is_empty() && edit::visible(&self.working, &self.search).is_empty();
+                if ui.button("+ New term").clicked() || add_from_search {
                     self.new_term();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -324,6 +321,10 @@ impl DictionaryPanel {
             });
         });
 
+        // A new term's errors stay hidden until Save, but still disable the button.
+        let mut issues = edit::validate(&self.working);
+        let has_errors = issues.iter().any(|x| x.error);
+        issues.retain(|x| !(Some(x.term) == self.fresh && x.spoken.is_none()));
         Panel::bottom("dict-footer").frame(bare(0)).resizable(false).show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -334,7 +335,7 @@ impl DictionaryPanel {
                 ui.label(RichText::new(format!("→ {}", edit::preview(&self.working, &self.test))).color(GREEN));
             }
             ui.add_space(6.0);
-            self.footer(ui);
+            self.footer(ui, has_errors);
         });
 
         Panel::left("dict-list")
@@ -528,7 +529,7 @@ impl DictionaryPanel {
         });
     }
 
-    fn footer(&mut self, ui: &mut egui::Ui) {
+    fn footer(&mut self, ui: &mut egui::Ui, has_errors: bool) {
         let mut reload = false;
         let mut overwrite = false;
         match &self.banner {
@@ -549,7 +550,7 @@ impl DictionaryPanel {
         }
         let n = edit::changes(&self.loaded, &self.working);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let can = self.is_dirty() && !self.has_errors();
+            let can = self.is_dirty() && !has_errors;
             if ui.add_enabled(can, Button::new("Save")).on_hover_text(format!("{CMD}S")).clicked() {
                 self.save();
             }

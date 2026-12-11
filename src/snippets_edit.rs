@@ -4,6 +4,7 @@ use crate::phonetic;
 use crate::snippets::{self, Snippet, Snippets};
 
 pub use crate::dictionary_edit::changes;
+use crate::dictionary_edit::{duplicates, fold};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Field {
@@ -26,18 +27,16 @@ pub struct Deleted {
     pub snippet: Snippet,
 }
 
-fn fold(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
-}
-
 pub fn validate(list: &[Snippet]) -> Vec<Issue> {
+    let triggers: Vec<_> = list.iter().map(|s| snippets::words(&s.trigger)).collect();
+    let duplicate = duplicates(&triggers);
     let mut out = Vec::new();
     for (i, s) in list.iter().enumerate() {
-        let w = snippets::words(&s.trigger);
+        let w = &triggers[i];
         let trigger = |error, message| Issue { snippet: i, field: Field::Trigger, error, message };
         if w.is_empty() {
             out.push(trigger(true, "Trigger needs at least one word".into()));
-        } else if (0..list.len()).any(|j| j != i && snippets::words(&list[j].trigger) == w) {
+        } else if duplicate[i] {
             out.push(trigger(true, format!("'{}' is already a trigger", w.join(" "))));
         } else if let [word] = w.as_slice() {
             if phonetic::is_common(word) {
@@ -62,7 +61,7 @@ pub fn visible(list: &[Snippet], query: &str) -> Vec<usize> {
     let q = fold(query);
     let mut v: Vec<usize> =
         (0..list.len()).filter(|&i| q.is_empty() || fold(&list[i].trigger).contains(&q) || fold(&list[i].text).contains(&q)).collect();
-    v.sort_by_key(|&i| (snippets::words(&list[i].trigger).join(" "), i));
+    v.sort_by_cached_key(|&i| snippets::words(&list[i].trigger).join(" "));
     v
 }
 

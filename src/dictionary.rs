@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Term {
     pub written: String,
     #[serde(default)]
@@ -56,13 +56,25 @@ fn split_token(tok: &str) -> (&str, &str, &str) {
     (&tok[..start], &tok[start..end], &tok[end..])
 }
 
-/// Append an inflectional suffix without doubling a final 'e' ("Dictate" + "es" -> "Dictates").
-fn append_suffix(written: &str, suffix: &str) -> String {
+struct Token<'a> {
+    raw: &'a str,
+    lead: &'a str,
+    core: &'a str,
+    trail: &'a str,
+    stem: &'a str,
+    suffix: &'a str,
+}
+
+/// Keep surrounding punctuation without doubling a final 'e' ("Dictate" + "es" -> "Dictates").
+fn append_term(out: &mut String, lead: &str, written: &str, suffix: &str, trail: &str) {
+    out.push_str(lead);
+    out.push_str(written);
     if suffix.eq_ignore_ascii_case("es") && written.ends_with(['e', 'E']) {
-        format!("{written}{}", &suffix[1..])
+        out.push_str(&suffix[1..]);
     } else {
-        format!("{written}{suffix}")
+        out.push_str(suffix);
     }
+    out.push_str(trail);
 }
 
 /// True when `a` and `b` are just inflectional/derivational variants of the same English word
@@ -80,9 +92,8 @@ fn is_word_inflection(heard: &str, screen: &str) -> bool {
 }
 /// Strip a plural/possessive suffix; returns (stem, suffix).
 fn strip_suffix(core: &str) -> (&str, &str) {
-    let lower = core.to_ascii_lowercase();
     for suf in ["'s", "es", "s"] {
-        if lower.len() > suf.len() + 1 && lower.ends_with(suf) {
+        if core.len() > suf.len() + 1 && core.as_bytes()[core.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes()) {
             let cut = core.len() - suf.len();
             return (&core[..cut], &core[cut..]);
         }
@@ -159,17 +170,15 @@ impl Dictionary {
         Ok(SaveOutcome::Saved(file_stamp(p)))
     }
 
-    /// All (phrase, written) pairs, longest phrase first, lowercased phrase. A blank written or
-    /// spoken form (possible in a hand-edited file) is left out: it would match any token.
-    fn phrases(&self) -> Vec<(Vec<String>, &str)> {
-        let mut v: Vec<(Vec<String>, &str)> = Vec::new();
+    /// Longest phrase first, preserving dictionary order for ties. Matching ignores ASCII
+    /// case, so borrow the words directly. Blank forms would match any token.
+    fn phrases(&self) -> Vec<(Vec<&str>, &str)> {
+        let mut v = Vec::new();
         for t in self.terms.iter().filter(|t| !t.written.trim().is_empty()) {
-            // split like the spoken forms, or a two-word name ("Showah Co") never matches
-            v.push((t.written.to_ascii_lowercase().split_whitespace().map(String::from).collect(), &t.written));
-            for s in &t.spoken {
-                let words: Vec<String> = s.to_ascii_lowercase().split_whitespace().map(String::from).collect();
+            for form in std::iter::once(&t.written).chain(&t.spoken) {
+                let words: Vec<_> = form.split_whitespace().collect();
                 if !words.is_empty() {
-                    v.push((words, &t.written));
+                    v.push((words, t.written.as_str()));
                 }
             }
         }
@@ -190,14 +199,17 @@ impl Dictionary {
         // unrelated longer word doesn't false-match a shorter dictionary entry.
         // Keys also collide across unrelated words of the same length ("scroll"/"sequel"
         // both -> "SKL"), so the spelling must be close too.
-        let close = |candidate: &str| candidate.chars().count() == core.chars().count() && phonetic::spelled_alike(candidate, core);
+        let len = core.chars().count();
+        let close = |candidate: &str| {
+            candidate.chars().count() == len && phonetic::key(candidate) == k && phonetic::spelled_alike(candidate, core)
+        };
         // An all-caps acronym is spelled out when spoken ("bee oh el"), so its written form
         // is never what the STT heard; matching it phonetically turns any short "PL"-sounding
         // word into "BOL". Acronyms match only through their spoken forms.
         let acronym = |w: &str| w.len() > 1 && w.chars().all(|c| c.is_ascii_uppercase());
         for t in self.terms.iter().filter(|t| t.phonetic) {
-            if (!acronym(&t.written) && phonetic::key(&t.written) == k && close(&t.written))
-                || t.spoken.iter().any(|s| !s.contains(' ') && phonetic::key(s) == k && close(s))
+            if (!acronym(&t.written) && close(&t.written))
+                || t.spoken.iter().any(|s| !s.contains(' ') && close(s))
             {
                 return Some(&t.written);
             }
@@ -221,6 +233,9 @@ impl Dictionary {
     /// in the very field being dictated into, so a looser match than the dictionary's is safe;
     /// common words and acronyms are never changed.
     fn screen_lookup(&self, core: &str) -> Option<&str> {
+        if self.screen.is_empty() {
+            return None;
+        }
         let n = core.chars().count();
         // Contractions ("can't" -> "Carnet") are never misheard proper names; possessives already
         // had "'s" stripped into `stem` before calling this.
@@ -237,53 +252,58 @@ impl Dictionary {
     }
 
     pub fn apply(&self, text: &str) -> String {
-        let tokens: Vec<&str> = text.split(' ').collect();
+        if self.terms.is_empty() && self.screen.is_empty() {
+            return text.to_string();
+        }
+        // Each token can be compared with every phrase. Split punctuation and suffixes once.
+        let tokens: Vec<_> = text.split(' ').map(|raw| {
+            let (lead, core, trail) = split_token(raw);
+            let (stem, suffix) = strip_suffix(core);
+            Token { raw, lead, core, trail, stem, suffix }
+        }).collect();
         let phrases = self.phrases();
-        let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+        let mut out = String::with_capacity(text.len());
         let mut i = 0;
         'outer: while i < tokens.len() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let first = &tokens[i];
             // exact, longest first
             for (phrase, written) in &phrases {
                 let n = phrase.len();
-                if i + n > tokens.len() {
-                    continue;
-                }
-                let same = |j: usize| split_token(tokens[i + j]).1.eq_ignore_ascii_case(&phrase[j]);
-                if !(0..n - 1).all(same) {
+                let Some(words) = tokens.get(i..i + n) else { continue };
+                if !words[..n - 1].iter().zip(phrase).all(|(t, word)| t.core.eq_ignore_ascii_case(word)) {
                     continue;
                 }
                 // the last word whole ("chris"), else with a plural or possessive ending ("hobs")
-                let (_, last_core, trail) = split_token(tokens[i + n - 1]);
-                let suffix = if same(n - 1) {
-                    Some("")
+                let last = &words[n - 1];
+                let suffix = if last.core.eq_ignore_ascii_case(phrase[n - 1]) {
+                    ""
+                } else if last.stem.eq_ignore_ascii_case(phrase[n - 1]) {
+                    last.suffix
                 } else {
-                    let (stem, suffix) = strip_suffix(last_core);
-                    stem.eq_ignore_ascii_case(&phrase[n - 1]).then_some(suffix)
+                    continue;
                 };
-                if let Some(suffix) = suffix {
-                    let (lead, _, _) = split_token(tokens[i]);
-                    out.push(format!("{lead}{}{trail}", append_suffix(written, suffix)));
-                    i += n;
-                    continue 'outer;
-                }
+                append_term(&mut out, first.lead, written, suffix, last.trail);
+                i += n;
+                continue 'outer;
             }
-            // phonetic, single token
-            let (lead, core, trail) = split_token(tokens[i]);
-            let (stem, suffix) = strip_suffix(core);
             // a screen name whole first: "Jones" isn't "Jon" plus "es"
-            let found = self
-                .phonetic_lookup(stem)
-                .map(|w| (w, suffix))
-                .or_else(|| self.screen_lookup(core).map(|w| (w, "")))
-                .or_else(|| self.screen_lookup(stem).map(|w| (w, suffix)));
+            let found = self.phonetic_lookup(first.stem)
+                .map(|w| (w, first.suffix))
+                .or_else(|| self.screen_lookup(first.core).map(|w| (w, "")))
+                .or_else(|| {
+                    if first.suffix.is_empty() { None } else { self.screen_lookup(first.stem).map(|w| (w, first.suffix)) }
+                });
             if let Some((written, suffix)) = found {
-                out.push(format!("{lead}{}{trail}", append_suffix(written, suffix)));
+                append_term(&mut out, first.lead, written, suffix, first.trail);
             } else {
-                out.push(tokens[i].to_string());
+                out.push_str(first.raw);
             }
             i += 1;
         }
-        out.join(" ")
+        out
     }
 
     /// What `learn` would add for this edit, without changing the dictionary.
@@ -516,6 +536,16 @@ mod tests {
     #[test]
     fn exact_single_word_case_insensitive() {
         assert_eq!(dict().apply("the Hob is late"), "the HAWB is late");
+    }
+
+    #[test]
+    fn matching_preserves_spacing_punctuation_suffix_case_and_tie_order() {
+        let d = Dictionary::from_terms(vec![
+            Term { written: "HQ".into(), spoken: vec!["main".into()], phonetic: false },
+            Term { written: "NorthGate".into(), spoken: vec!["Main  Gate".into()], phonetic: false },
+            Term { written: "Other".into(), spoken: vec!["main gate".into()], phonetic: false },
+        ]);
+        assert_eq!(d.apply("  (MAIN gate'S),  main! "), "  (NorthGate'S),  HQ! ");
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 use crate::dictionary::{Dictionary, Term};
 use crate::phonetic;
+use std::collections::HashMap;
+use std::hash::Hash;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Issue {
@@ -19,25 +21,49 @@ pub struct Deleted {
     pub term: Term,
 }
 
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Flag every occurrence, including the first. Both editors validate on every frame.
+pub(crate) fn duplicates<T: Eq + Hash>(keys: &[T]) -> Vec<bool> {
+    let mut seen = HashMap::with_capacity(keys.len());
+    let mut duplicate = vec![false; keys.len()];
+    for (i, key) in keys.iter().enumerate() {
+        if let Some(previous) = seen.insert(key, i) {
+            duplicate[previous] = true;
+            duplicate[i] = true;
+        }
+    }
+    duplicate
+}
+
 pub fn validate(terms: &[Term]) -> Vec<Issue> {
+    let written: Vec<_> = terms.iter().map(|t| fold(&t.written)).collect();
+    let duplicate = duplicates(&written);
+    let spoken: Vec<Vec<_>> = terms.iter().map(|t| t.spoken.iter().map(|s| fold(s)).collect()).collect();
+    // Report the first *other* term, even if a term repeats its own spoken form.
+    let mut owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, forms) in spoken.iter().enumerate() {
+        for form in forms {
+            let rows = owners.entry(form).or_default();
+            if rows.last() != Some(&i) {
+                rows.push(i);
+            }
+        }
+    }
     let mut out = Vec::new();
     for (i, t) in terms.iter().enumerate() {
-        let w = fold(&t.written);
-        if w.is_empty() {
+        if written[i].is_empty() {
             out.push(Issue { term: i, spoken: None, error: true, message: "Written form can't be empty".into() });
-        } else if (0..terms.len()).any(|j| j != i && fold(&terms[j].written) == w) {
+        } else if duplicate[i] {
             out.push(Issue { term: i, spoken: None, error: true, message: format!("'{}' is already a term", t.written.trim()) });
         }
-        for (k, s) in t.spoken.iter().enumerate() {
-            let s = fold(s);
+        for (k, s) in spoken[i].iter().enumerate() {
             if s.is_empty() {
                 continue;
             }
-            if let Some(j) = (0..terms.len()).find(|&j| j != i && terms[j].spoken.iter().any(|x| fold(x) == s)) {
+            if let Some(&j) = owners[s.as_str()].iter().find(|&&j| j != i) {
                 out.push(Issue {
                     term: i,
                     spoken: Some(k),
@@ -45,7 +71,7 @@ pub fn validate(terms: &[Term]) -> Vec<Issue> {
                     message: format!("'{s}' is also a spoken form of '{}'", terms[j].written.trim()),
                 });
             }
-            if !s.contains(' ') && phonetic::is_common(&s) {
+            if !s.contains(' ') && phonetic::is_common(s) {
                 out.push(Issue {
                     term: i,
                     spoken: Some(k),
@@ -82,7 +108,7 @@ pub fn visible(terms: &[Term], query: &str) -> Vec<usize> {
     let mut v: Vec<usize> = (0..terms.len())
         .filter(|&i| q.is_empty() || fold(&terms[i].written).contains(&q) || terms[i].spoken.iter().any(|s| fold(s).contains(&q)))
         .collect();
-    v.sort_by_key(|&i| (fold(&terms[i].written), i));
+    v.sort_by_cached_key(|&i| fold(&terms[i].written));
     v
 }
 
@@ -97,20 +123,24 @@ pub fn undo(terms: &mut Vec<Term>, d: Deleted) -> usize {
 }
 
 /// Items added, removed or edited; an edit counts once (it's one item missing on each side).
-pub fn changes<T: PartialEq>(loaded: &[T], working: &[T]) -> usize {
-    fn missing<T: PartialEq>(a: &[T], b: &[T]) -> usize {
-        let mut pool: Vec<&T> = b.iter().collect();
-        a.iter()
-            .filter(|t| match pool.iter().position(|x| x == t) {
-                Some(p) => {
-                    pool.swap_remove(p);
-                    false
-                }
-                None => true,
-            })
-            .count()
+pub fn changes<T: Eq + Hash>(loaded: &[T], working: &[T]) -> usize {
+    if loaded == working {
+        return 0;
     }
-    missing(working, loaded).max(missing(loaded, working))
+    // Match equal items once, regardless of order. Unmatched items on opposite sides
+    // count as a single edit, including when an unsaved list contains duplicates.
+    let mut remaining = HashMap::with_capacity(loaded.len());
+    for item in loaded {
+        *remaining.entry(item).or_insert(0usize) += 1;
+    }
+    let mut matches = 0;
+    for item in working {
+        if let Some(count) = remaining.get_mut(item).filter(|n| **n > 0) {
+            *count -= 1;
+            matches += 1;
+        }
+    }
+    loaded.len().max(working.len()) - matches
 }
 
 /// `text` as the (unsaved) terms would rewrite it. Terms with no written form are skipped:
@@ -154,6 +184,16 @@ mod tests {
     fn shared_spoken_ignores_case_and_spaces() {
         let e = errors(&[t("HAWB", &["Hob "]), t("Hobart", &["hob"])]);
         assert_eq!(e.iter().map(|i| (i.term, i.spoken)).collect::<Vec<_>>(), vec![(0, Some(0)), (1, Some(0))]);
+    }
+
+    #[test]
+    fn repeated_forms_conflict_only_with_other_terms_in_file_order() {
+        let a = t("Alpha", &["zorb", "Zorb"]);
+        assert!(errors(std::slice::from_ref(&a)).is_empty());
+        let e = errors(&[a, t("Beta", &["zorb"]), t("Gamma", &["zorb"])]);
+        assert_eq!(e.len(), 4);
+        assert!(e[..2].iter().all(|issue| issue.message.ends_with("'Beta'")));
+        assert!(e[2..].iter().all(|issue| issue.message.ends_with("'Alpha'")));
     }
 
     #[test]
@@ -213,6 +253,13 @@ mod tests {
         let d = delete(&mut terms, 1);
         terms.clear();
         assert_eq!(undo(&mut terms, d), 0);
+    }
+
+    #[test]
+    fn changes_ignore_order_but_count_duplicate_rows() {
+        assert_eq!(changes(&[1, 2, 1], &[2, 1, 1]), 0);
+        assert_eq!(changes(&[1, 2, 1], &[2, 2, 1]), 1);
+        assert_eq!(changes(&[1, 1], &[1, 2, 3]), 2);
     }
 
     #[test]

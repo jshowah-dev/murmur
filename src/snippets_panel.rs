@@ -286,8 +286,8 @@ impl SnippetsPanel {
                     self.settle = None;
                 }
                 let enter = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let nothing_found = !self.search.trim().is_empty() && edit::visible(&self.working, &self.search).is_empty();
-                if ui.button("+ New snippet").clicked() || (enter && nothing_found) {
+                let add_from_search = enter && !self.search.trim().is_empty() && edit::visible(&self.working, &self.search).is_empty();
+                if ui.button("+ New snippet").clicked() || add_from_search {
                     self.new_snippet();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

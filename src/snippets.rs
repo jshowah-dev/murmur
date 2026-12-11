@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Snippet {
     pub trigger: String,
     pub text: String,
@@ -73,6 +73,9 @@ impl Snippets {
     /// Replace trigger phrases with placeholder characters that later cleanup steps leave alone.
     /// Returns the marked text and the expansion for each placeholder, for `restore`.
     pub fn mark(&self, text: &str) -> (String, Vec<String>) {
+        if self.snippets.is_empty() {
+            return (text.to_string(), Vec::new());
+        }
         let mut triggers: Vec<(Vec<String>, &str)> = self
             .snippets
             .iter()
@@ -82,13 +85,14 @@ impl Snippets {
         triggers.sort_by_key(|(words, _)| std::cmp::Reverse(words.len()));
 
         let tokens: Vec<&str> = text.split(' ').collect();
+        let normalized: Vec<_> = tokens.iter().map(|t| bare(t)).collect();
         let mut out: Vec<String> = Vec::new();
         let mut expansions: Vec<String> = Vec::new();
         let mut i = 0;
         'tokens: while i < tokens.len() {
             for (words, expansion) in &triggers {
                 let n = words.len();
-                if i + n <= tokens.len() && tokens[i..i + n].iter().zip(words).all(|(t, w)| bare(t) == *w) {
+                if i + n <= tokens.len() && &normalized[i..i + n] == words.as_slice() {
                     let lead = &tokens[i][..tokens[i].len() - tokens[i].trim_start_matches(|c: char| !c.is_alphanumeric()).len()];
                     let last = tokens[i + n - 1];
                     let trail = &last[last.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
@@ -126,6 +130,9 @@ pub fn words(trigger: &str) -> Vec<String> {
 
 /// Swap each placeholder left by `Snippets::mark` for its expansion.
 pub fn restore(text: &str, expansions: &[String]) -> String {
+    if expansions.is_empty() {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match (ch as u32).checked_sub(PLACEHOLDER).and_then(|k| expansions.get(k as usize)) {
