@@ -1,0 +1,49 @@
+name: Retry release after macOS runner shortage
+
+# A job that never gets a Mac cannot run its own retry step. Inspect the completed
+# release from Linux without checking out the tag or executing any of its code.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'v') &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry only an unassigned Mac after Windows succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+          # A manual retry may have started while this workflow waited for Linux.
+          current=$(gh api "$run" --jq 'select(.status == "completed" and .conclusion == "failure") | .run_attempt')
+          if [[ "$current" != "$ATTEMPT" ]]; then exit 0; fi
+
+          job=$(gh api "$run/attempts/$ATTEMPT/jobs" --jq '
+            select(any(.jobs[]; .name == "windows" and .conclusion == "success"))
+            | .jobs[] | select(.name == "macos" and .conclusion == "cancelled"
+              and (.runner_name // "") == "" and (.steps | length) == 0) | .id')
+          if [[ -z "$job" ]]; then exit 0; fi
+
+          reason=$(gh api "$repo/check-runs/$job/annotations" --jq '
+            any(.[]; .message | contains("job was not acquired by Runner of type hosted"))')
+          if [[ "$reason" == "true" ]]; then
+            echo "No Mac was assigned on attempt $ATTEMPT. Retrying job $job and its dependent publish step."
+            gh api --method POST "$repo/actions/jobs/$job/rerun"
+          fi
