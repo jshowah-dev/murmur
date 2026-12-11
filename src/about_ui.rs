@@ -28,6 +28,7 @@ const LICENSES: [(&str, &str); 6] = [
 #[derive(Debug, PartialEq)]
 enum Update {
     Checking,
+    Updating(String),
     UpToDate,
     Available(Release),
     Failed,
@@ -106,7 +107,7 @@ impl AboutApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.frame += 1;
-        if self.frame == 1 {
+        if self.frame == 1 && self.update == Update::Checking {
             self.rx = Some(check(ctx.clone()));
         }
         if self.frame == 2 {
@@ -148,6 +149,9 @@ impl AboutApp {
                     match &self.update {
                         Update::Checking => {
                             ui.label(RichText::new("checking for updates…").color(MUTED));
+                        }
+                        Update::Updating(tag) => {
+                            ui.label(RichText::new(format!("updating to v{tag}… Close to finish.")).color(GREEN));
                         }
                         Update::UpToDate => {
                             ui.label(RichText::new("up to date").color(MUTED));
@@ -202,11 +206,11 @@ impl AboutApp {
 
 /// Shows the About window, centred on screen. Blocks until closed, returning the newer release its
 /// check found, if any, and whether its update link was clicked.
-pub fn show(model: String, terms: usize, installed: bool) -> Option<(Release, bool)> {
+pub fn show(model: String, terms: usize, installed: bool, updating: Option<String>) -> Option<(Release, bool)> {
     #[cfg(windows)]
-    return window(model, terms, installed);
+    return window(model, terms, installed, updating);
     #[cfg(target_os = "macos")]
-    crate::child::ask(FLAG, &Request { model, terms, installed }).map(|r: Reply| (r.release, r.clicked))
+    crate::child::ask(FLAG, &Request { model, terms, installed, updating }).map(|r: Reply| (r.release, r.clicked))
 }
 
 /// The argument that starts Murmur as the About window.
@@ -219,6 +223,7 @@ struct Request {
     model: String,
     terms: usize,
     installed: bool,
+    updating: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -231,10 +236,10 @@ struct Reply {
 /// The About window's process.
 #[cfg(target_os = "macos")]
 pub fn run_child() -> anyhow::Result<()> {
-    crate::child::serve(|r: Request| window(r.model, r.terms, r.installed).map(|(release, clicked)| Reply { release, clicked }))
+    crate::child::serve(|r: Request| window(r.model, r.terms, r.installed, r.updating).map(|(release, clicked)| Reply { release, clicked }))
 }
 
-fn window(model: String, terms: usize, installed: bool) -> Option<(Release, bool)> {
+fn window(model: String, terms: usize, installed: bool, updating: Option<String>) -> Option<(Release, bool)> {
     let found = Rc::new(Cell::new(None));
     let clicked = Rc::new(Cell::new(false));
     let (app_found, app_clicked) = (found.clone(), clicked.clone());
@@ -257,7 +262,10 @@ fn window(model: String, terms: usize, installed: bool) -> Option<(Release, bool
             dark_theme(&cc.egui_ctx);
             load_system_font(&cc.egui_ctx);
             let hwnd = platform::window_of(cc);
-            Ok(Box::new(AboutApp { model, terms, update: Update::Checking, rx: None, installed, found: app_found, clicked: app_clicked, hwnd, frame: 0, was_focused: false, closing: false, height: 0.0 }))
+            // This window blocks the tray loop. A percentage here would go stale
+            // and another check would offer an update that is already in flight.
+            let update = updating.map_or(Update::Checking, Update::Updating);
+            Ok(Box::new(AboutApp { model, terms, update, rx: None, installed, found: app_found, clicked: app_clicked, hwnd, frame: 0, was_focused: false, closing: false, height: 0.0 }))
         }),
     );
     if let Err(e) = r {
@@ -273,7 +281,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_request_and_a_release_cross_to_and_from_the_child() {
-        let r = Request { model: "Parakeet TDT 0.6B v2".into(), terms: 12, installed: true };
+        let r = Request { model: "Parakeet TDT 0.6B v2".into(), terms: 12, installed: true, updating: Some("0.5.43".into()) };
         assert_eq!(crate::child::round_trip(&r), Some(r));
         let release = Release { tag: "0.5.0".into(), setup_url: "https://example.com/s.exe".into(), setup_size: 123_456_789, sha_url: "https://example.com/s.sha256".into() };
         let reply = Reply { release, clicked: true };
@@ -325,6 +333,21 @@ mod tests {
 
     fn esc() -> egui::Event {
         egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn updating_shows_status_instead_of_checking_or_offering_another_download() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.update = Update::Updating("0.5.43".into());
+        app.frame = 0;
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.rx.is_none());
+        app.frame = 5;
+        let (text, _) = frame(&ctx, &mut app, vec![]);
+        assert!(text.iter().any(|t| t.contains("updating to v0.5.43")));
+        assert!(!text.iter().any(|t| t.contains('→')));
+        assert!(!app.clicked.get());
     }
 
     #[test]

@@ -205,6 +205,11 @@ impl Offer {
         self.release.as_ref()
     }
 
+    /// Stays active through verification and the wait for a safe restart.
+    pub fn in_progress(&self) -> Option<&str> {
+        self.release.as_ref().filter(|_| self.busy).map(|r| r.tag.as_str())
+    }
+
     /// The release to download; None if nothing is on offer or a download is already running.
     pub fn start(&mut self) -> Option<Release> {
         if self.busy {
@@ -506,9 +511,12 @@ mod tests {
         let mut o = Offer::default();
         assert_eq!(o.start(), None);
         assert!(o.available(release("0.4.5")));
+        assert_eq!(o.in_progress(), None);
         assert_eq!(o.start(), Some(release("0.4.5")));
         assert_eq!(o.start(), None);
+        assert_eq!(o.in_progress(), Some("0.4.5"));
         o.failed();
+        assert_eq!(o.in_progress(), None);
         assert_eq!(o.start(), Some(release("0.4.5")));
     }
 

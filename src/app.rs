@@ -326,7 +326,9 @@ pub fn main() -> Result<()> {
     // the window a caret message is about; leaving it closes the message
     let mut said_in: Option<isize> = None;
     // a downloaded update and when to install it
-    let mut install_at: Option<(PathBuf, Instant)> = None;
+    let mut pending_install: Option<(PathBuf, Restart)> = None;
+    // Independent of the caret animation and dictation messages, even with bubbles off.
+    let mut update_note: Option<Mote> = None;
     let tray = Tray::create(&cfg.ptt_key_label())?;
     let (up_tx, up_rx) = unbounded::<UpdateMsg>();
     let checker_tx = up_tx.clone();
@@ -418,6 +420,13 @@ pub fn main() -> Result<()> {
             awaiting = None;
         }
         mote.animate();
+        if let Some(note) = &mut update_note {
+            if note.is_active() {
+                note.move_progress(overlay.above_physical(), captioning || mote.is_speaking());
+            }
+            // Reduced motion can go straight to Hidden. Still hide the native window.
+            note.animate();
+        }
         for note in mote.take_notes() {
             tray.notify("Murmur", &note);
         }
@@ -467,6 +476,7 @@ pub fn main() -> Result<()> {
             tray.show_menu(overlay.hwnd());
         }
         if let Some(ev) = tray.poll() {
+            let mut request_update = false;
             match ev {
                 TrayEvent::TogglePause => {
                     paused = !paused;
@@ -531,15 +541,7 @@ pub fn main() -> Result<()> {
                         open_path(std::path::Path::new(update::RELEASES_PAGE));
                     }
                 }
-                TrayEvent::Update | TrayEvent::BalloonUpdate => {
-                    let tag = offer.release().map(|r| r.tag.clone());
-                    if let (Some(tag), true) = (tag, start_update(&mut offer, &tray, &up_tx)) {
-                        // the balloon or the menu is gone: say something's happening
-                        tray.notify(&format!("Updating to Murmur v{tag}"), "Murmur restarts when it's installed.");
-                        mote.say_progress(Message::plain(&updating(&tag, 0)), overlay.centre_physical(), Target::Pill(overlay.above_physical()));
-                        said_in = None;
-                    }
-                }
+                TrayEvent::Update | TrayEvent::BalloonUpdate => request_update = true,
                 TrayEvent::DownloadModel => {
                     tray.set_model(Some("Downloading speech model… 0%"), false);
                     let models = Config::default().model_dir_path().parent().map(PathBuf::from).unwrap_or_default();
@@ -548,23 +550,27 @@ pub fn main() -> Result<()> {
                 }
                 TrayEvent::About => {
                     let terms = dict.lock().map(|d| d.terms.len()).unwrap_or(0);
-                    if let Some((r, clicked)) = about_ui::show(about_ui::model_label(&model_dir), terms, installed_copy) {
+                    let updating = offer.in_progress().map(str::to_owned);
+                    if let Some((r, clicked)) = about_ui::show(about_ui::model_label(&model_dir), terms, installed_copy, updating) {
                         let tag = r.tag.clone();
                         // the hourly check may not have seen it yet: offer it in the tray too, without a balloon
                         if offer.available(r) {
                             log::info!("update available: v{tag} (from About)");
                             tray.set_update(Some(&update_label(&tag, installed_copy)), true);
                         }
-                        if clicked && start_update(&mut offer, &tray, &up_tx) {
-                            // the window is gone and the tray menu is closed: say something's happening
-                            tray.notify(&format!("Updating to Murmur v{tag}"), "Murmur restarts when it's installed.");
-                            mote.say_progress(Message::plain(&updating(&tag, 0)), overlay.centre_physical(), Target::Pill(overlay.above_physical()));
-                            said_in = None;
-                        }
+                        request_update = clicked;
                     }
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
                 TrayEvent::Quit => return false,
+            }
+            if request_update {
+                if let Some(r) = offer.start() {
+                    if mote.is_saying(&Message::plain(&available(&r.tag, true))) {
+                        mote.dismiss();
+                    }
+                    start_update(r, &tray, &up_tx, &overlay, &mut update_note);
+                }
             }
         }
         while let Some(ev) = ended.take().or_else(|| hk_rx.try_recv().ok()) {
@@ -825,31 +831,16 @@ pub fn main() -> Result<()> {
                     }
                 }
                 UpdateMsg::UpdateProgress(p) => {
-                    if let Some(tag) = offer.release().map(|r| r.tag.clone()) {
-                        mote.progress(Message::plain(&updating(&tag, p)), p as f32 / 100.0);
+                    if let Some(tag) = offer.in_progress() {
+                        show_progress(&tray, &mut update_note, &updating(tag, p), p);
                     }
-                }
-                // the installer would force-close the editor and lose unsaved edits
-                UpdateMsg::Downloaded(_) if editor::is_open() => {
-                    if mote.is_filling() {
-                        mote.dismiss();
-                    }
-                    offer.failed();
-                    restore_update_item(&tray, &offer, installed_copy);
-                    tray.notify("Close the Dictionary & Snippets window to update", "Then choose Update again.");
                 }
                 UpdateMsg::Downloaded(path) => {
-                    // the note reads Restarting… for a beat first; the install blocks the loop
-                    let beat = if mote.progress(Message::plain(RESTARTING), 1.0) { motion::scaled(motion::duration::CONFIRM) } else { Duration::ZERO };
-                    install_at = Some((path, Instant::now() + beat));
+                    pending_install = Some((path, Restart::Ready));
                 }
                 UpdateMsg::Failed(why) => {
-                    if mote.is_filling() {
-                        mote.dismiss();
-                    }
                     log::error!("update download: {why}");
-                    offer.failed();
-                    restore_update_item(&tray, &offer, installed_copy);
+                    update_failed(&tray, &mut offer, &mut update_note);
                     tray.notify("Update failed", &why);
                 }
                 UpdateMsg::ModelProgress(p) => tray.set_model(Some(&format!("Downloading speech model… {p}%")), false),
@@ -864,21 +855,28 @@ pub fn main() -> Result<()> {
                 }
             }
         }
-        // not mid-dictation: installing quits Murmur
-        if let Some((path, _)) = install_at.take_if(|(_, at)| Instant::now() >= *at && !forwarding && !expect_words) {
-            match update::install(&path) {
-                Ok(()) => {
-                    log::info!("installing {}; quitting", path.display());
-                    return false;
-                }
-                Err(e) => {
-                    log::error!("start installer: {e}");
-                    if mote.is_filling() {
-                        mote.dismiss();
+        if let Some((path, restart)) = &mut pending_install {
+            let label = restart.advance(forwarding || expect_words, Instant::now());
+            // The installer would force-close the editor. Check before announcing
+            // the restart and again at installation in case the editor opened meanwhile.
+            if (label.is_some() || *restart == Restart::Install) && editor::is_open() {
+                pending_install = None;
+                update_failed(&tray, &mut offer, &mut update_note);
+                tray.notify("Close the Dictionary & Snippets window to update", "Then choose Update again.");
+            } else if let Some(label) = label {
+                show_progress(&tray, &mut update_note, label, 100);
+            } else if *restart == Restart::Install {
+                match update::install(path) {
+                    Ok(()) => {
+                        log::info!("installing {}; quitting", path.display());
+                        return false;
                     }
-                    offer.failed();
-                    restore_update_item(&tray, &offer, installed_copy);
-                    tray.notify("Update failed", &format!("Couldn't start the installer: {e}"));
+                    Err(e) => {
+                        log::error!("start installer: {e}");
+                        pending_install = None;
+                        update_failed(&tray, &mut offer, &mut update_note);
+                        tray.notify("Update failed", &format!("Couldn't start the installer: {e}"));
+                    }
                 }
             }
         }
@@ -1048,6 +1046,38 @@ fn updating(tag: &str, percent: u8) -> String {
 }
 
 const RESTARTING: &str = "Restarting…";
+const WAITING: &str = "Update ready · Waiting for dictation";
+
+#[derive(Debug, PartialEq)]
+enum Restart {
+    Ready,
+    Waiting,
+    ConfirmUntil(Instant),
+    Install,
+}
+
+impl Restart {
+    /// Installing quits Murmur. Keep the ready note up until the paste finishes,
+    /// then show the restart notice for a full beat, even after another key press.
+    fn advance(&mut self, dictating: bool, now: Instant) -> Option<&'static str> {
+        if dictating {
+            if *self != Self::Waiting {
+                *self = Self::Waiting;
+                return Some(WAITING);
+            }
+        } else {
+            match self {
+                Self::Ready | Self::Waiting => {
+                    *self = Self::ConfirmUntil(now + motion::scaled(motion::duration::CONFIRM));
+                    return Some(RESTARTING);
+                }
+                Self::ConfirmUntil(at) if now >= *at => *self = Self::Install,
+                _ => {}
+            }
+        }
+        None
+    }
+}
 
 /// The mote says `m`, flying from `from` to `to`, or to just above the pill with no caret.
 /// Returns the window a caret message is about, for `said_in`.
@@ -1119,20 +1149,26 @@ fn resting(paused: bool) -> OverlayState {
     if paused { OverlayState::Paused } else { OverlayState::Idle }
 }
 
-/// Downloads the release on offer, unless a download already runs; `Downloaded` then installs it.
-/// True when a download started.
-fn start_update(offer: &mut update::Offer, tray: &Tray, tx: &crossbeam_channel::Sender<UpdateMsg>) -> bool {
-    let Some(r) = offer.start() else { return false };
-    tray.set_update(Some("Downloading update…"), false);
+/// Start once, whether requested from About, the menu or a notification.
+fn start_update(r: update::Release, tray: &Tray, tx: &crossbeam_channel::Sender<UpdateMsg>, overlay: &Overlay, note: &mut Option<Mote>) {
+    tray.notify(&format!("Updating to Murmur v{}", r.tag), "Murmur restarts when it's installed.");
+    let label = updating(&r.tag, 0);
+    tray.set_update(Some(&label), false);
+    // Allocate a separate click-through window only when the first download starts.
+    if note.is_none() {
+        *note = Mote::create(true).map_err(|e| log::warn!("update progress window: {e:#}")).ok();
+    }
+    if let Some(note) = note {
+        note.say_progress(Message::plain(&label), overlay.centre_physical(), Target::Pill(overlay.above_physical()));
+    }
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let mut last = u8::MAX;
-        let progress_tx = tx.clone();
+        let mut last = 0;
         let msg = match update::download(&r, &update::download_dir(), &mut |n| {
             let p = percent(n, r.setup_size);
             if p != last {
                 last = p;
-                let _ = progress_tx.send(UpdateMsg::UpdateProgress(p));
+                let _ = tx.send(UpdateMsg::UpdateProgress(p));
             }
         }) {
             Ok(path) => UpdateMsg::Downloaded(path),
@@ -1140,12 +1176,22 @@ fn start_update(offer: &mut update::Offer, tray: &Tray, tx: &crossbeam_channel::
         };
         let _ = tx.send(msg);
     });
-    true
 }
 
-fn restore_update_item(tray: &Tray, offer: &update::Offer, installed: bool) {
+fn show_progress(tray: &Tray, note: &mut Option<Mote>, label: &str, percent: u8) {
+    tray.set_update(Some(label), false);
+    if let Some(note) = note {
+        note.progress(Message::plain(label), percent as f32 / 100.0);
+    }
+}
+
+fn update_failed(tray: &Tray, offer: &mut update::Offer, note: &mut Option<Mote>) {
+    if let Some(note) = note {
+        note.dismiss();
+    }
+    offer.failed();
     if let Some(r) = offer.release() {
-        tray.set_update(Some(&update_label(&r.tag, installed)), true);
+        tray.set_update(Some(&update_label(&r.tag, true)), true);
     }
 }
 
@@ -1221,6 +1267,21 @@ mod tests {
         assert_eq!(unheard(true, true, false), Some(Unheard::Here), "the mote is out: it says it where it is");
         assert_eq!(unheard(true, false, true), Some(Unheard::WaitForCaret), "the caret lookup is still running");
         assert_eq!(unheard(true, false, false), Some(Unheard::AbovePill), "no caret found");
+    }
+
+    #[test]
+    fn restart_waits_for_dictation_and_gives_a_new_press_another_beat() {
+        let mut state = Restart::Ready;
+        let start = Instant::now();
+        let beat = motion::scaled(motion::duration::CONFIRM);
+        assert_eq!(state.advance(true, start), Some(WAITING));
+        assert_eq!(state.advance(true, start + beat), None);
+        assert_eq!(state.advance(false, start + beat), Some(RESTARTING));
+        assert_eq!(state.advance(true, start + beat * 2), Some(WAITING));
+        assert_eq!(state.advance(false, start + beat * 3), Some(RESTARTING));
+        assert_eq!(state, Restart::ConfirmUntil(start + beat * 4));
+        assert_eq!(state.advance(false, start + beat * 4), None);
+        assert_eq!(state, Restart::Install);
     }
 
     #[test]

@@ -257,6 +257,10 @@ impl Tray {
     /// muda has no hidden items, so the optional ones are taken out and put back in order.
     fn show_extras(&self, model: bool, update: bool) {
         let (had_model, had_update) = self.shown.get();
+        // Progress changes only the label. Keep the menu items in place.
+        if (had_model, had_update) == (model, update) {
+            return;
+        }
         if had_model {
             let _ = self.menu.remove(&self.model);
         }

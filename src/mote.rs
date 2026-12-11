@@ -235,6 +235,20 @@ impl Flight {
         self.fill.is_some() && matches!(self.phase, Phase::Flying { then: Then::Say, .. } | Phase::Speaking { .. })
     }
 
+    /// Follow the pill as it grows or moves. Keep the same animation and fill.
+    fn move_progress(&mut self, target: Pt) -> bool {
+        if !self.is_filling() {
+            return false;
+        }
+        match &mut self.phase {
+            Phase::Flying { to, .. } | Phase::Speaking { at: to, .. } if *to != target => {
+                *to = target;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Moves an open progress note's fill on to `to` (0..=1) and its words to `m`, in place.
     /// False, changing nothing, when no progress note is showing.
     pub(crate) fn progress(&mut self, m: Message, to: f32, now: Instant) -> bool {
@@ -444,6 +458,13 @@ fn tag_box(at: Pt, open: f32, text: (i32, i32), scale: f32, centred: bool) -> Ta
 /// Top-left for a `w`×`h` window at (x, y), pulled inside `work`.
 fn fit(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
     (x.clamp(work.left, (work.right - w).max(work.left)), y.clamp(work.top, (work.bottom - h).max(work.top)))
+}
+
+/// Leave room for the 30-point caption and its gap. Windows stacks upward
+/// from the bottom of the screen and macOS downward from the notch.
+fn progress_anchor((x, y): Pt, scale: f32, stacked: bool) -> Pt {
+    let offset = if stacked { 44.0 * scale } else { 0.0 };
+    (x, if cfg!(windows) { y - offset } else { y + offset })
 }
 
 /// A progress note's fill: the mote's green, dark enough that the light text on it stays AA
@@ -692,8 +713,12 @@ impl Mote {
         moved
     }
 
-    pub(crate) fn is_filling(&self) -> bool {
-        self.flight.is_filling()
+    /// The caption and ordinary messages get the row nearest the pill.
+    pub(crate) fn move_progress(&mut self, pill: Pt, stacked: bool) {
+        let at = progress_anchor(pill, self.scale, stacked);
+        if self.flight.move_progress(self.px(at)) {
+            self.layout = None;
+        }
     }
 
     pub(crate) fn dismiss(&mut self) {
@@ -1191,6 +1216,49 @@ mod tests {
         f.say_progress(Message::plain("Updating · 0%"), PILL, Target::Pill(PILL), t0);
         f.progress(Message::plain("Updating · 40%"), 0.4, t0);
         assert_eq!(f.sprite(t0).unwrap().fill, Some(0.4));
+    }
+
+    #[test]
+    fn update_leaves_room_for_a_caption_and_returns_to_the_pill() {
+        for scale in [1.0, 1.5, 2.0] {
+            let at = progress_anchor(PILL, scale, true);
+            let tag = tag_box(at, 1.0, (200, 18), scale, true);
+            if cfg!(windows) {
+                assert!(tag.cy + tag.h / 2.0 < PILL.1 - 10.0 - 30.0 * scale);
+            } else {
+                // The Mac anchor is 50 points below the bottom of the island.
+                assert!(tag.cy - tag.h / 2.0 > PILL.1 - 50.0 + 10.0 + 30.0);
+            }
+            assert_eq!(progress_anchor(PILL, scale, false), PILL);
+        }
+    }
+
+    #[test]
+    fn update_keeps_its_fill_through_dictation_and_dismisses_on_failure() {
+        let now = Instant::now();
+        let mut update = Flight::new(false);
+        let mut dictation = Flight::new(false);
+        update.say_progress(Message::plain("Updating"), PILL, Target::Pill(PILL), now);
+        update.progress(Message::plain("2%"), 0.02, now);
+        let stacked = progress_anchor(PILL, 1.0, true);
+        assert!(update.move_progress(stacked));
+        let later = now + Duration::from_secs(5);
+        dictation.dismiss(later);
+        dictation.launch(PILL, CARET, later);
+        let s = update.sprite(later).unwrap();
+        assert_eq!(s.at, stacked);
+        assert_eq!(s.fill, Some(0.02));
+        assert!(update.progress(Message::plain("60%"), 0.6, later));
+        dictation.dissolve(later);
+        assert!(update.move_progress(PILL));
+        let done = later + Duration::from_secs(5);
+        let s = update.sprite(done).unwrap();
+        assert_eq!(s.at, PILL);
+        assert_eq!(s.fill, Some(0.6));
+        assert_eq!(s.open, 1.0);
+        update.dismiss(done);
+        assert!(!update.is_filling());
+        assert!(update.sprite(done + Duration::from_secs(1)).is_none());
     }
 
     #[test]

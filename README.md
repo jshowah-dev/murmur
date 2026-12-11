@@ -60,7 +60,9 @@ Murmur lives in the menu bar, with a small pill above the Dock. To start it when
 
 ## Updating
 
-Murmur checks for a new version a minute after it starts and then every hour, and **About Murmur** checks whenever you open it. When there is one, Murmur shows a notification and adds **Update to vX.Y.Z…** to its menu. Click either: Murmur downloads the new version, checks it against the release's published checksum, installs it and restarts. If the Dictionary & Snippets window is open, Murmur asks you to close it first, then choose **Update** again.
+Murmur checks for a new version a minute after it starts and then every hour, and **About Murmur** checks when you open it unless an update is already underway. When there is one, Murmur shows a notification and adds **Update to vX.Y.Z…** to its menu. Click either: Murmur downloads the new version, checks it against the release's published checksum, installs it and restarts. If the Dictionary & Snippets window is open, Murmur asks you to close it first, then choose **Update** again.
+
+You can dictate while an update downloads. The progress indicator stays beside the pill, and the menu shows the percentage. If the download finishes while you’re speaking, Murmur waits for the dictation to finish before restarting.
 
 **Windows:** this updates the copy the installer put in place, and keeps your start-with-Windows choice. Zip users see **Get vX.Y.Z…** instead, which opens [Releases](../../releases): quit Murmur (tray icon → Quit), unzip the new zip over the old folder, replacing the files, and start `murmur.exe`.
 
