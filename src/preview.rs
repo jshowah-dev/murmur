@@ -6,6 +6,7 @@
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -44,9 +45,35 @@ pub fn is_installed(dir: &Path) -> bool {
 /// punctuated like the final.
 pub struct Engine {
     rec: OfflineRecognizer,
-    audio: Vec<f32>,
-    /// `audio.len()` at the last decode
-    decoded_at: usize,
+    audio: PreviewAudio,
+}
+
+/// The preview only rereads the most recent eight seconds. Count new samples separately
+/// so the decode cadence doesn't change when the window fills.
+#[derive(Default)]
+struct PreviewAudio {
+    samples: VecDeque<f32>,
+    fresh: usize,
+}
+
+impl PreviewAudio {
+    fn push(&mut self, samples: &[f32]) {
+        crate::audio::push_recent(&mut self.samples, samples, WINDOW);
+        self.fresh += samples.len();
+    }
+
+    fn due(&mut self) -> Option<&[f32]> {
+        if self.samples.len() < FIRST || self.fresh < EVERY {
+            return None;
+        }
+        self.fresh = 0;
+        Some(self.samples.make_contiguous())
+    }
+
+    fn restart(&mut self) {
+        self.samples.clear();
+        self.fresh = 0;
+    }
 }
 
 impl Engine {
@@ -68,34 +95,16 @@ impl Engine {
         let t0 = Instant::now();
         let rec = OfflineRecognizer::create(&config).ok_or_else(|| anyhow!("create preview recognizer from {}", dir.display()))?;
         log::info!("preview model loaded in {:.2}s", t0.elapsed().as_secs_f32());
-        Ok(Engine { rec, audio: Vec::new(), decoded_at: 0 })
+        Ok(Engine { rec, audio: PreviewAudio::default() })
     }
 
-    /// Starts over on fresh speech.
-    fn restart(&mut self) {
-        self.audio.clear();
-        self.decoded_at = 0;
-    }
-
-    /// Adds `samples`; when enough new audio has come in, decodes and returns the text heard
-    /// since the last restart (its last `WINDOW`, for long stretches).
-    fn accept(&mut self, samples: &[f32]) -> Option<String> {
-        self.audio.extend_from_slice(samples);
-        if !due(self.audio.len(), self.decoded_at) {
-            return None;
-        }
-        self.decoded_at = self.audio.len();
-        let from = self.audio.len().saturating_sub(WINDOW);
+    fn decode_due(&mut self) -> Option<String> {
+        let samples = self.audio.due()?;
         let stream = self.rec.create_stream();
-        stream.accept_waveform(16_000, &self.audio[from..]);
+        stream.accept_waveform(16_000, samples);
         self.rec.decode(&stream);
         Some(stream.get_result().map(|r| r.text.trim().to_string()).unwrap_or_default())
     }
-}
-
-/// Whether `len` samples, `decoded_at` of them already decoded, call for a decode.
-fn due(len: usize, decoded_at: usize) -> bool {
-    len >= FIRST && len - decoded_at >= EVERY
 }
 
 /// Parakeet chunks kept in the caption's text; each is at least 3 s of speech.
@@ -117,6 +126,9 @@ impl Composer {
     /// Parakeet's text for the speech up to the last pause; the live words for it are dropped.
     pub fn commit(&mut self, text: String) {
         if !text.is_empty() {
+            if self.committed.len() == RECENT_CHUNKS {
+                self.committed.remove(0);
+            }
             self.committed.push(text);
         }
         self.tail.clear();
@@ -126,17 +138,18 @@ impl Composer {
         self.tail = text;
     }
 
-    /// Only the recent committed chunks, joined.
-    fn committed_raw(&self) -> String {
-        let recent = &self.committed[self.committed.len().saturating_sub(RECENT_CHUNKS)..];
-        recent.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+    fn append_tail(&self, mut head: String) -> String {
+        if !self.tail.is_empty() {
+            if !head.is_empty() {
+                head.push(' ');
+            }
+            head.push_str(&self.tail);
+        }
+        head
     }
 
-    /// The text worth showing: the caption only has room for the end, and a hands-free
-    /// dictation can run for minutes, so only the last chunks are cleaned and shown.
     pub fn raw(&self) -> String {
-        let recent = &self.committed[self.committed.len().saturating_sub(RECENT_CHUNKS)..];
-        recent.iter().chain(std::iter::once(&self.tail)).filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+        self.append_tail(self.committed.join(" "))
     }
 }
 
@@ -191,15 +204,17 @@ where
                             }
                         }
                         if let Some(e) = engine.as_mut() {
-                            e.restart();
+                            e.audio.restart();
                         }
                         active = engine.is_some();
                     }
-                    PreviewCmd::Audio(mut samples) => {
+                    PreviewCmd::Audio(samples) => {
+                        let Some(e) = engine.as_mut().filter(|_| active) else { continue };
+                        e.audio.push(&samples);
                         // a slow machine falls behind: take everything queued in one decode
                         loop {
                             match rx.try_recv() {
-                                Ok(PreviewCmd::Audio(more)) => samples.extend(more),
+                                Ok(PreviewCmd::Audio(more)) => e.audio.push(&more),
                                 Ok(other) => {
                                     next = Some(other);
                                     break;
@@ -207,19 +222,17 @@ where
                                 Err(_) => break,
                             }
                         }
-                        if let (true, Some(e)) = (active, engine.as_mut()) {
-                            let t0 = Instant::now();
-                            if let Some(heard) = e.accept(&samples) {
-                                stats.decoded(t0.elapsed(), !heard.is_empty());
-                                text.tail(heard);
-                                emit(&text, &clean, &mut sent, &out);
-                            }
+                        let t0 = Instant::now();
+                        if let Some(heard) = e.decode_due() {
+                            stats.decoded(t0.elapsed(), !heard.is_empty());
+                            text.tail(heard);
+                            emit(&text, &clean, &mut sent, &out);
                         }
                     }
                     PreviewCmd::Commit(t) => {
                         if let (true, Some(e)) = (active, engine.as_mut()) {
                             text.commit(t);
-                            e.restart();
+                            e.audio.restart();
                             emit(&text, &clean, &mut sent, &out);
                         }
                     }
@@ -265,7 +278,7 @@ impl Stats {
 /// Sends the caption if it changed. When committed chunks already end a sentence, clean the live
 /// tail separately so an unfinalized lowercase fragment doesn't drop the committed period.
 fn emit(text: &Composer, clean: &impl Fn(&str) -> String, sent: &mut String, out: &impl Fn(String)) {
-    let committed = text.committed_raw();
+    let committed = text.committed.join(" ");
     let caption = if !committed.is_empty() && !text.tail.is_empty() && committed.ends_with(['.', '?', '!']) {
         let head = clean(&committed);
         let tail = clean(&text.tail);
@@ -276,7 +289,7 @@ fn emit(text: &Composer, clean: &impl Fn(&str) -> String, sent: &mut String, out
             (false, false) => format!("{head} {tail}"),
         }
     } else {
-        let raw = text.raw();
+        let raw = text.append_tail(committed);
         if raw.is_empty() { String::new() } else { clean(&raw) }
     };
     if caption != *sent {
@@ -325,6 +338,7 @@ mod tests {
             c.commit(t.into());
         }
         c.tail("four".into());
+        assert_eq!(c.committed.len(), RECENT_CHUNKS);
         assert_eq!(c.raw(), "Two. Three. four");
     }
 
@@ -379,10 +393,32 @@ mod tests {
 
     #[test]
     fn the_first_decode_waits_for_half_a_second_then_every_400_ms() {
-        assert!(!due(FIRST - 1, 0));
-        assert!(due(FIRST, 0));
-        assert!(!due(FIRST + EVERY - 1, FIRST));
-        assert!(due(FIRST + EVERY, FIRST));
+        let mut audio = PreviewAudio::default();
+        for n in [FIRST, EVERY] {
+            audio.push(&vec![0.0; n - 1]);
+            assert!(audio.due().is_none());
+            audio.push(&[0.0]);
+            assert!(audio.due().is_some());
+        }
+    }
+
+    #[test]
+    fn preview_rolls_over_without_changing_cadence_and_restarts_empty() {
+        let mut audio = PreviewAudio::default();
+        let input: Vec<f32> = (0..WINDOW * 3).map(|n| n as f32).collect();
+        audio.push(&input[..2 * WINDOW]);
+        assert_eq!(audio.due().unwrap(), &input[WINDOW..2 * WINDOW]);
+        for chunk in input[2 * WINDOW..].chunks(EVERY) {
+            audio.push(&chunk[..EVERY - 1]);
+            assert!(audio.due().is_none());
+            audio.push(&chunk[EVERY - 1..]);
+            let end = chunk[EVERY - 1] as usize + 1;
+            assert_eq!(audio.due().unwrap(), &input[end - WINDOW..end]);
+        }
+        audio.push(&[1.0; 100]);
+        audio.restart();
+        assert!(audio.samples.is_empty());
+        assert_eq!(audio.fresh, 0);
     }
 
     /// The preview model on the speech WAV it ships with: words arrive before the audio ends.
@@ -399,8 +435,9 @@ mod tests {
         let mut texts = Vec::new();
         for c in wave.samples().chunks(1_600) {
             let t0 = Instant::now();
-            if let Some(t) = e.accept(c) {
-                texts.push((e.audio.len() as f32 / 16_000.0, t0.elapsed().as_millis(), t));
+            e.audio.push(c);
+            if let Some(t) = e.decode_due() {
+                texts.push((e.audio.samples.len() as f32 / 16_000.0, t0.elapsed().as_millis(), t));
             }
         }
         for (at, ms, t) in &texts {

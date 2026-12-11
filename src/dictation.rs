@@ -71,10 +71,13 @@ impl Dictation {
         for s in segs {
             last = s.speech;
             self.speech_samples += last;
-            if !self.buf.is_empty() {
+            if self.buf.is_empty() {
+                self.buf = s.samples;
+            } else {
+                self.buf.reserve(SEGMENT_GAP + s.samples.len());
                 self.buf.extend(std::iter::repeat_n(0.0, SEGMENT_GAP));
+                self.buf.extend(s.samples);
             }
-            self.buf.extend(s.samples);
         }
         last
     }
@@ -96,10 +99,10 @@ impl Dictation {
             // a sentence end before the split or a capital after it may be the model's, not the speaker's
             if let Some(prev) = self.texts.last_mut().filter(|p| suspect_seam(p, &next) && !self.seam_tail.is_empty()) {
                 let t0 = Instant::now();
-                let mut seam = self.seam_tail.clone();
+                let seam = &mut self.seam_tail;
                 seam.extend(std::iter::repeat_n(0.0, SEGMENT_GAP));
                 seam.extend_from_slice(&self.buf[..self.buf.len().min(SEAM_SIDE)]);
-                let joined = join_seam(prev, &next, &rec.transcribe(&seam));
+                let joined = join_seam(prev, &next, &rec.transcribe(seam));
                 split_ms = t0.elapsed().as_millis();
                 log::info!("split: {} in {split_ms} ms", if joined.is_some() { "one sentence" } else { "kept" });
                 if let Some((p, n)) = joined {
@@ -108,9 +111,10 @@ impl Dictation {
                 }
             }
             self.texts.push(next);
-            self.seam_tail = self.buf[self.buf.len().saturating_sub(SEAM_SIDE)..].to_vec();
+            self.seam_tail.clear();
+            self.seam_tail.extend_from_slice(&self.buf[self.buf.len().saturating_sub(SEAM_SIDE)..]);
         }
-        self.buf.clear();
+        self.buf = Vec::new();
         (text, split_ms)
     }
 

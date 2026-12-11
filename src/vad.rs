@@ -25,9 +25,11 @@ const VOICE_RATIO: f32 = 0.1;
 /// loudest: the key going down clicks too, and next to a click soft speech would pass for quiet.
 fn quiet_windows(levels: &[f32], skip: usize) -> usize {
     let levels = &levels[..levels.len().saturating_sub(skip)];
-    let mut sorted = levels.to_vec();
-    sorted.sort_by(f32::total_cmp);
-    let loud = sorted.get(sorted.len().saturating_sub(1) * 9 / 10).copied().unwrap_or(0.0);
+    if levels.is_empty() {
+        return 0;
+    }
+    let mut work = levels.to_vec();
+    let loud = *work.select_nth_unstable_by((levels.len() - 1) * 9 / 10, f32::total_cmp).1;
     if loud <= 0.0 {
         return 0;
     }
@@ -44,11 +46,11 @@ pub struct Segment {
 pub struct Vad {
     inner: VoiceActivityDetector,
     pending: Vec<f32>,
-    /// Every sample fed to the detector since the last reset; `SpeechSegment::start` indexes it.
+    /// Original mic samples still available for a segment, ending at `levels.len() * WINDOW`.
     fed: Vec<f32>,
-    /// Where in `fed` the last finished segment ended.
+    /// Absolute sample index since reset, like the detector's segment positions.
     last_end: usize,
-    /// The rms of every window in `fed`.
+    /// One RMS per complete window since reset, including discarded audio.
     levels: Vec<f32>,
 }
 
@@ -69,21 +71,33 @@ impl Vad {
         config.num_threads = 1;
         config.provider = Some("cpu".into());
         let inner = VoiceActivityDetector::create(&config, 120.0).ok_or_else(|| anyhow!("create VAD from {}", model.display()))?;
-        Ok(Vad { inner, pending: Vec::new(), fed: Vec::new(), last_end: 0, levels: Vec::new() })
+        Ok(Vad { inner, pending: Vec::with_capacity(WINDOW), fed: Vec::new(), last_end: 0, levels: Vec::new() })
     }
 
     fn drain(&mut self) -> Vec<Segment> {
         let mut out = Vec::new();
+        let total = self.levels.len() * WINDOW;
+        let base = total - self.fed.len();
         while let Some(seg) = self.inner.front() {
             let start = seg.start().max(0) as usize;
-            let end = (start + seg.samples().len()).min(self.fed.len());
+            let end = (start + seg.samples().len()).clamp(base, total);
             // never back into the last segment, which a 15 s force-split abuts: the seam's audio
             // would be heard twice
-            let from = start.saturating_sub(PRE_ROLL).max(self.last_end).min(end);
+            let from = start.saturating_sub(PRE_ROLL).max(self.last_end).max(base).min(end);
             // from what was fed, not the detector's copy, which is louder by GAIN
-            out.push(Segment { samples: self.fed[from..end].to_vec(), speech: end - start.clamp(from, end) });
+            out.push(Segment { samples: self.fed[from - base..end - base].to_vec(), speech: end - start.clamp(from, end) });
             self.last_end = end;
             self.inner.pop();
+        }
+        // Finished speech can never be used again. During silence keep the pre-roll plus
+        // a second for Silero to confirm an onset (min_speech_duration is 100 ms). Trim
+        // in batches so a long pause doesn't shift the whole buffer on every mic callback.
+        const LOOKBACK: usize = PRE_ROLL + 16_000;
+        if !out.is_empty() {
+            self.fed.drain(..self.last_end - base);
+        }
+        if self.fed.len() > 2 * LOOKBACK && !self.inner.detected() {
+            self.fed.drain(..self.fed.len() - LOOKBACK);
         }
         out
     }
@@ -94,20 +108,32 @@ impl Vad {
         if GAIN == 1.0 {
             self.inner.accept_waveform(window);
         } else {
-            let louder: Vec<f32> = window.iter().map(|s| (s * GAIN).clamp(-1.0, 1.0)).collect();
+            let mut louder = [0.0; WINDOW];
+            for (dst, s) in louder.iter_mut().zip(window) {
+                *dst = (s * GAIN).clamp(-1.0, 1.0);
+            }
             self.inner.accept_waveform(&louder);
         }
     }
 
-    pub fn push(&mut self, samples: &[f32]) -> Vec<Segment> {
-        self.pending.extend_from_slice(samples);
-        let mut offset = 0;
-        while offset + WINDOW <= self.pending.len() {
-            let window: Vec<f32> = self.pending[offset..offset + WINDOW].to_vec();
+    pub fn push(&mut self, mut samples: &[f32]) -> Vec<Segment> {
+        if !self.pending.is_empty() {
+            let n = samples.len().min(WINDOW - self.pending.len());
+            self.pending.extend_from_slice(&samples[..n]);
+            if self.pending.len() < WINDOW {
+                return Vec::new();
+            }
+            let mut window = std::mem::take(&mut self.pending);
             self.feed(&window);
-            offset += WINDOW;
+            window.clear();
+            self.pending = window;
+            samples = &samples[n..];
         }
-        self.pending.drain(..offset);
+        let (windows, remainder) = samples.as_chunks::<WINDOW>();
+        self.pending.extend_from_slice(remainder);
+        for window in windows {
+            self.feed(window);
+        }
         self.drain()
     }
 
@@ -126,7 +152,7 @@ impl Vad {
         if self.inner.detected() {
             0
         } else {
-            self.fed.len().saturating_sub(self.last_end)
+            (self.levels.len() * WINDOW).saturating_sub(self.last_end)
         }
     }
 
@@ -150,6 +176,40 @@ impl Vad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_discards_old_audio_without_changing_segments_or_pause_timing() {
+        let path = crate::config::Config::default().vad_model_path();
+        if !path.exists() {
+            eprintln!("VAD not installed; skipped");
+            return;
+        }
+        let wave = sherpa_onnx::Wave::read("tests/fixtures/split_one_sentence.wav").unwrap();
+        let mut audio = vec![0.0; 16_000 * 6];
+        audio.extend_from_slice(wave.samples());
+        audio.extend_from_slice(&[0.0; 16_000 * 5]);
+        audio.extend_from_slice(wave.samples());
+        let mut vad = Vad::new(&path, 500).unwrap();
+        let mut expected = vad.push(&audio);
+        let quiet = vad.quiet_samples();
+        let ended = vad.voice_ended(1_600);
+        expected.extend(vad.flush());
+        assert!(expected.len() >= 2);
+        vad.reset();
+        let mut got = Vec::new();
+        for chunk in audio.chunks(173) {
+            got.extend(vad.push(chunk));
+        }
+        assert!(vad.fed.len() < audio.len() / 2);
+        assert_eq!(vad.quiet_samples(), quiet);
+        assert_eq!(vad.voice_ended(1_600), ended);
+        got.extend(vad.flush());
+        assert_eq!(got.len(), expected.len());
+        for (a, b) in got.iter().zip(expected) {
+            assert_eq!(a.speech, b.speech);
+            assert!(a.samples == b.samples);
+        }
+    }
 
     /// 1 s of silence, then the speech WAV that ships with the model: the first segment must
     /// carry PRE_ROLL samples from before the onset Silero reports.

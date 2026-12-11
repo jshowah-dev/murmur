@@ -189,7 +189,14 @@ pub fn spawn(ptt_vks: Arc<Mutex<Vec<u16>>>, max: Duration, tx: Sender<HotkeyEven
             loop {
                 let (ptt, ctrl_key) = ptt_vks.lock().map(|vks| (all_down(&vks, down), is_control(&vks))).unwrap_or((false, false));
                 // a Control push-to-talk key holds Control on every dictation, so it can't mean edit
-                let input = Input { ptt, shift: shift_down(), esc: down(VK_ESCAPE), ctrl: !ctrl_key && ctrl_down() };
+                // At rest only PTT can change the state. Avoid querying unrelated keys
+                // on every poll, especially the three separate Shift states.
+                let input = Input {
+                    ptt,
+                    shift: ptt && shift_down(),
+                    esc: matches!(m.phase, Phase::Latched { .. }) && down(VK_ESCAPE),
+                    ctrl: ptt && !ctrl_key && ctrl_down(),
+                };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.step(input, Instant::now()))) {
                     Ok(evs) => {
                         for ev in evs {

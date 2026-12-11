@@ -13,6 +13,15 @@ pub use mac::*;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+/// Murmur pumps AppKit itself, so drain temporary Cocoa objects after each frame
+/// just as NSApplication's own event loop would. A false result ends the loop.
+pub fn run_event_loop(mut tick: impl FnMut() -> bool) {
+    #[cfg(target_os = "macos")]
+    while objc2::rc::autoreleasepool(|_| tick()) {}
+    #[cfg(windows)]
+    while tick() {}
+}
+
 /// One of Murmur's own windows (an egui viewport): its HWND on Windows, its NSView on macOS.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Window(pub isize);

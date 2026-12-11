@@ -126,12 +126,10 @@ impl State {
         if !self.recording {
             return;
         }
-        if self.preview.is_some() {
-            self.tell_preview(PreviewCmd::Audio(chunk.clone()));
-        }
         let Some(vad) = self.vad.as_mut() else { return };
         let segs = vad.push(&chunk);
         let quiet = vad.quiet_samples();
+        self.tell_preview(PreviewCmd::Audio(chunk));
         let last = self.speech.add(segs);
         if self.speech.ready(quiet, last) {
             self.decode_chunk();
@@ -267,10 +265,11 @@ impl State {
     }
 
     fn maybe_unload(&mut self) {
-        let mins = self.cfg.idle_unload_minutes;
-        if mins > 0 && !self.recording && self.rec.is_some() && self.last_used.elapsed() > Duration::from_secs(mins * 60) {
-            log::info!("unloading model after idle");
+        let idle = self.cfg.idle_unload();
+        if !idle.is_zero() && !self.recording && self.vad.is_some() && self.last_used.elapsed() > idle {
+            log::info!("unloading recognition and VAD models after idle");
             self.rec = None;
+            self.vad = None;
         }
     }
 }
@@ -296,6 +295,9 @@ pub fn spawn(
                         log::error!("pipeline panicked; restarting");
                         let _ = st.tx.send(PipelineMsg::Error(notice::RESTARTED.into()));
                         st.recording = false;
+                        st.tell_preview(PreviewCmd::Stop);
+                        st.speech.clear();
+                        st.screen = None;
                         st.vad = None;
                         st.rec = None;
                     }

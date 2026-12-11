@@ -1,4 +1,4 @@
-//! The tray app: hotkey, pill, mote and tray around the dictation pipeline. Windows-only for now.
+//! The tray app: hotkey, pill, mote and tray around the dictation pipeline.
 
 use crate::{
     about_ui, audio, audio_out, autostart, caption, caret, cleanup, context, config, correction, correction_ui, dictionary, editor, history, history_ui, hotkey, hotkey_ui,
@@ -355,7 +355,7 @@ pub fn main() -> Result<()> {
     // when the deferred mic opens: once the dot has flown to the pill and opened
     let mut mic_due = (mic_start == MicStart::AfterCarry).then(|| Instant::now() + motion::scaled(mote::FLIGHT + motion::duration::ENTER));
     let mut mic_used = Instant::now();
-    let mut ring: VecDeque<f32> = VecDeque::with_capacity(PRE_ROLL_SAMPLES * 2);
+    let mut ring: VecDeque<f32> = VecDeque::with_capacity(PRE_ROLL_SAMPLES);
     let mut forwarding = false;
     // a Release or Cancel that came in while a window had the loop's attention
     let mut ended: Option<HotkeyEvent> = None;
@@ -404,9 +404,11 @@ pub fn main() -> Result<()> {
         tray.show(&b);
     }
 
-    'main: loop {
+    let mut woken = crossbeam_channel::Select::new();
+    woken.recv(&hk_rx);
+    platform::run_event_loop(|| {
         if !overlay.pump_once() {
-            break;
+            return false;
         }
         overlay.animate();
         // you switched windows mid-flight: the words won't land where the mote is
@@ -457,10 +459,7 @@ pub fn main() -> Result<()> {
                 }
                 let _ = cmd_tx.send(PipelineCmd::Audio(chunk));
             } else {
-                ring.extend(chunk);
-                while ring.len() > PRE_ROLL_SAMPLES {
-                    ring.pop_front();
-                }
+                audio::push_recent(&mut ring, &chunk, PRE_ROLL_SAMPLES);
             }
         }
         if overlay.take_right_click() {
@@ -565,7 +564,7 @@ pub fn main() -> Result<()> {
                     }
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
-                TrayEvent::Quit => break 'main,
+                TrayEvent::Quit => return false,
             }
         }
         while let Some(ev) = ended.take().or_else(|| hk_rx.try_recv().ok()) {
@@ -590,10 +589,11 @@ pub fn main() -> Result<()> {
                     mic_used = Instant::now();
                     let playing = cfg.mute_output && output_mute.mute();
                     let _ = cmd_tx.send(PipelineCmd::Start);
-                    let pre_roll: Vec<f32> = ring.drain(..).collect();
                     // the pre-roll is what was playing, not you: it brought a video's words along
-                    if !playing {
-                        let _ = cmd_tx.send(PipelineCmd::Audio(pre_roll));
+                    if playing {
+                        ring.clear();
+                    } else if !ring.is_empty() {
+                        let _ = cmd_tx.send(PipelineCmd::Audio(ring.drain(..).collect()));
                     }
                     forwarding = true;
                     if cfg.live_preview {
@@ -869,7 +869,7 @@ pub fn main() -> Result<()> {
             match update::install(&path) {
                 Ok(()) => {
                     log::info!("installing {}; quitting", path.display());
-                    break 'main;
+                    return false;
                 }
                 Err(e) => {
                     log::error!("start installer: {e}");
@@ -900,10 +900,9 @@ pub fn main() -> Result<()> {
             }
         }
         // a hotkey event ends the wait: a release mustn't sit out the rest of a tick
-        let mut woken = crossbeam_channel::Select::new();
-        woken.recv(&hk_rx);
         let _ = woken.ready_timeout(Duration::from_millis(15));
-    }
+        true
+    });
     // a dictation already let go of is still decoded and pasted: Shutdown queues behind it
     let _ = cmd_tx.send(PipelineCmd::Shutdown);
     let quit_at = Instant::now();

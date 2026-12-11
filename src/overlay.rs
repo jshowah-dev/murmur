@@ -313,7 +313,10 @@ impl Pill {
         Pill { state: OverlayState::Idle, look: Look::default(), processing_at: None, pulse_at: None, stepped_at: Instant::now(), reduced }
     }
 
-    fn set(&mut self, state: OverlayState) {
+    /// A change of mode paints immediately. Mic levels alone are smoothed and
+    /// painted by step once per frame, even if several callbacks arrive together.
+    fn set(&mut self, state: OverlayState) -> bool {
+        let changed = std::mem::discriminant(&state) != std::mem::discriminant(&self.state);
         if state != OverlayState::Processing {
             self.processing_at = None;
         } else if self.state != OverlayState::Processing {
@@ -328,6 +331,7 @@ impl Pill {
         if !state.is_resting() {
             self.look.hover = 0.0;
         }
+        changed
     }
 
     /// Steps every per-frame value one frame toward where the state and cursor say it should be.
@@ -534,7 +538,9 @@ impl Overlay {
 
     pub fn set(&mut self, state: OverlayState) {
         let was_resting = self.pill.state.is_resting();
-        self.pill.set(state);
+        if !self.pill.set(state) && state.is_voice() {
+            return;
+        }
         if !state.is_resting() {
             // the live pill is click-through, so no leave message will come
             HOVERED.store(false, Ordering::Relaxed);
@@ -860,6 +866,18 @@ mod tests {
         let out = (6.0 * PITCH) as i32;
         assert!(column(w / 2 + out) > column(w / 2) + 0x80, "a word six columns ago has drifted out");
         assert!((column(w / 2 + out) as i32 - column(w / 2 - out) as i32).abs() < 0x40, "both ways alike");
+    }
+
+    #[test]
+    fn voice_levels_wait_for_the_frame_but_mode_changes_paint_immediately() {
+        let mut pill = Pill::new(true);
+        assert!(pill.set(OverlayState::Listening(0.0)));
+        assert!(!pill.set(OverlayState::Listening(0.8)));
+        assert!(pill.step(false, || unreachable!()));
+        assert_eq!(pill.look.level, 0.8);
+        assert!(pill.set(OverlayState::Locked(0.8)));
+        assert!(!pill.set(OverlayState::Locked(0.3)));
+        assert!(pill.set(OverlayState::Processing));
     }
 
     #[test]

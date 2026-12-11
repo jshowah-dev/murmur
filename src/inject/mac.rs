@@ -113,7 +113,6 @@ pub fn undo() {
 }
 
 /// Undo the previous paste in the target app, then paste `text`.
-#[allow(dead_code)] // fix-last's card, phase 2 on macOS
 pub fn undo_then_paste(text: &str) -> Result<InjectRecord> {
     undo();
     sleep(Duration::from_millis(100));

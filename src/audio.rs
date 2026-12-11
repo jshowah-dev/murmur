@@ -3,8 +3,16 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use crossbeam_channel::Sender;
 use sherpa_onnx::LinearResampler;
+use std::collections::VecDeque;
 
 pub const TARGET_RATE: u32 = 16_000;
+
+/// Append audio in order, evicting old samples before the buffer would grow past the limit.
+pub fn push_recent(buffer: &mut VecDeque<f32>, samples: &[f32], limit: usize) {
+    let samples = &samples[samples.len().saturating_sub(limit)..];
+    buffer.drain(..(buffer.len() + samples.len()).saturating_sub(limit));
+    buffer.extend(samples);
+}
 
 pub struct Capture {
     _stream: cpal::Stream,
@@ -66,20 +74,24 @@ impl Capture {
 
         macro_rules! build {
             ($t:ty, $conv:expr) => {{
-                let tx = tx.clone();
+                // Resampling returns its own vector. Keep the downmix scratch space
+                // across callbacks, including while the mic is open between dictations.
+                let mut mono = Vec::new();
                 device.build_input_stream(
                     config,
                     move |data: &[$t], _: &cpal::InputCallbackInfo| {
                         if data.is_empty() {
                             return;
                         }
-                        let mono: Vec<f32> = data
-                            .chunks(channels)
-                            .map(|f| f.iter().map(|&s| $conv(s)).sum::<f32>() / channels as f32)
-                            .collect();
+                        mono.clear();
+                        if channels == 1 {
+                            mono.extend(data.iter().copied().map($conv));
+                        } else {
+                            mono.extend(data.chunks(channels).map(|f| f.iter().map(|&s| $conv(s)).sum::<f32>() / channels as f32));
+                        }
                         let out = match &resampler {
                             Some(r) => r.resample(&mono, false),
-                            None => mono,
+                            None => std::mem::take(&mut mono),
                         };
                         let _ = tx.send(out);
                     },
@@ -103,6 +115,17 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_audio_stays_in_order_and_never_outgrows_the_window() {
+        let mut ring = VecDeque::with_capacity(4);
+        push_recent(&mut ring, &[1., 2., 3.], 4);
+        push_recent(&mut ring, &[4., 5.], 4);
+        assert_eq!(ring, [2., 3., 4., 5.]);
+        push_recent(&mut ring, &[6., 7., 8., 9., 10.], 4);
+        assert_eq!(ring, [7., 8., 9., 10.]);
+        assert_eq!(ring.capacity(), 4);
+    }
+
     #[test]
     fn rms_of_silence_is_zero_and_of_ones_is_one() {
         assert_eq!(rms(&[0.0; 8]), 0.0);

@@ -69,10 +69,7 @@ impl Overlay {
 
     pub fn set(&mut self, state: OverlayState) {
         LIVE.store(!state.is_resting(), Ordering::Relaxed);
-        let level_only = std::mem::discriminant(&state) == std::mem::discriminant(&self.pill.state);
-        self.pill.set(state);
-        // a new voice level alone waits for the next frame, which eases toward it
-        if !level_only {
+        if self.pill.set(state) {
             self.paint();
         }
     }
