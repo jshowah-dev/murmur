@@ -37,7 +37,7 @@ Fix ONLY: \
 (1) misplaced sentence splits, stray punctuation, or capitalization from brief pauses; \
 (2) clear sound-alike speech recognition errors in context (e.g. \"QA bill\" -> \"QA build\", \"finance rolls\" -> \"finance roles\", \"Claude\"/\"cloud\"); \
 (3) \"1\" vs \"one\" when context clearly requires it (spell out \"one\" as a pronoun or prose determiner; keep digits for labels and counts; keep other digits as digits); \
-(4) spoken self-corrections (\"actually\", \"I mean\", \"no wait\", \"sorry\", \"never mind\"): keep only the speaker's final version. \
+(4) spoken self-corrections (\"actually\", \"I mean\", \"no wait\", \"sorry\", \"never mind\") and obvious mid-word false starts immediately before the restarted word (e.g. \"reduction reduced\" -> \"reduced\"): keep only the speaker's final version. \
 If already clean, output the transcript unchanged. Output ONLY the text, nothing else.";
 
 const SHOTS: &[(&str, &str)] = &[
@@ -187,6 +187,25 @@ fn allowed_compound(a: &[String], b: &[String]) -> bool {
     ja == jb || (!phonetic::key(&ja).is_empty() && phonetic::key(&ja) == phonetic::key(&jb) && phonetic::spelled_alike(&ja, &jb))
 }
 
+/// True when `dropped` immediately before `next` looks like a mid-word false start or stutter
+/// ("reduct reduced", "reduction reduced", "descrip describe"), so the AI pass may drop it even
+/// without a spoken self-correction marker.
+fn allowed_stutter_drop(dropped: &str, next: &str) -> bool {
+    if dropped == next
+        || dropped.chars().any(|c| c.is_ascii_digit())
+        || next.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let d_len = dropped.chars().count();
+    let n_len = next.chars().count();
+    if d_len < 3 || n_len < 4 {
+        return false;
+    }
+    let shared = dropped.chars().zip(next.chars()).take_while(|(a, b)| a == b).count();
+    shared >= 4 && (phonetic::spelled_alike(dropped, next) || next.starts_with(dropped) || dropped.starts_with(next))
+}
+
 /// Validates a non-shortening polish output using word-level diffing: every word edit must be a
 /// narrowly allowed context/ASR fix, acronyms/ticket IDs must survive verbatim, and total word
 /// edits are capped. Pure punctuation/casing edits (0 word diffs) always pass.
@@ -211,13 +230,14 @@ fn accept_polish(input: &str, out: &str, before: &[String], after: &[String]) ->
     let mut del: Vec<String> = Vec::new();
     let mut ins: Vec<String> = Vec::new();
     let mut edits = 0usize;
-    let check_hunk = |del: &mut Vec<String>, ins: &mut Vec<String>, edits: &mut usize| -> bool {
+    let check_hunk = |del: &mut Vec<String>, ins: &mut Vec<String>, next_equal: Option<&str>, edits: &mut usize| -> bool {
         if del.is_empty() && ins.is_empty() {
             return true;
         }
         let ok = match (del.len(), ins.len()) {
             (1, 1) => allowed_word_swap(&del[0], &ins[0]),
             (2, 1) | (1, 2) => allowed_compound(del, ins),
+            (1, 0) => next_equal.is_some_and(|next| allowed_stutter_drop(&del[0], next)),
             _ => false,
         };
         del.clear();
@@ -230,7 +250,7 @@ fn accept_polish(input: &str, out: &str, before: &[String], after: &[String]) ->
     for change in diff.iter_all_changes() {
         match change.tag() {
             ChangeTag::Equal => {
-                if !check_hunk(&mut del, &mut ins, &mut edits) {
+                if !check_hunk(&mut del, &mut ins, Some(change.value()), &mut edits) {
                     return false;
                 }
             }
@@ -238,7 +258,7 @@ fn accept_polish(input: &str, out: &str, before: &[String], after: &[String]) ->
             ChangeTag::Insert => ins.push((*change.value()).to_string()),
         }
     }
-    if !check_hunk(&mut del, &mut ins, &mut edits) {
+    if !check_hunk(&mut del, &mut ins, None, &mut edits) {
         return false;
     }
     let max_edits = (before.len() / 8).max(2);
@@ -472,6 +492,23 @@ mod tests {
             accept("I meant Claude Flair.", "I meant Cloudflare.").as_deref(),
             Some("I meant Cloudflare.")
         );
+        // Adjacent mid-word false start before the restarted word may be dropped without a marker
+        assert_eq!(
+            accept(
+                "I want a tighter cut, at least 200 words reduction reduced.",
+                "I want a tighter cut, at least 200 words reduced."
+            )
+            .as_deref(),
+            Some("I want a tighter cut, at least 200 words reduced.")
+        );
+        assert_eq!(
+            accept(
+                "I want a tighter cut, at least 200 words reduct reduced.",
+                "I want a tighter cut, at least 200 words reduced."
+            )
+            .as_deref(),
+            Some("I want a tighter cut, at least 200 words reduced.")
+        );
     }
 
     #[test]
@@ -515,6 +552,15 @@ mod tests {
         );
         assert_eq!(
             accept("Please check the logs today.", "Please check the logs."),
+            None
+        );
+        // Short prefixes or intentional repeats are still never dropped without a marker
+        assert_eq!(
+            accept("Check the app approval flow.", "Check the approval flow."),
+            None
+        );
+        assert_eq!(
+            accept("I know that that works.", "I know that works."),
             None
         );
     }

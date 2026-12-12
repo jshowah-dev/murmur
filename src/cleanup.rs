@@ -47,7 +47,7 @@ const JARGON: &[&str] = &["app", "repo", "prod", "auth", "env", "spec", "docs", 
 /// True when `prev` is a stutter of `next`: the same word again, or the start of `next` cut off.
 /// A sentence end between them is a real repeat ("Done. Done."), and a cut-off that is itself a
 /// real word is more likely meant ("pro professional", "app approval").
-fn stutters(prev: &str, next: &str, dict: &Dictionary) -> bool {
+fn stutters(prev: &str, next: &str, opens: bool, dict: &Dictionary) -> bool {
     if prev.ends_with(['.', '!', '?']) {
         return false;
     }
@@ -62,12 +62,25 @@ fn stutters(prev: &str, next: &str, dict: &Dictionary) -> bool {
     if inflects(&p, &n) {
         return true;
     }
-    p.len() >= 2
-        && n.len() > p.len() + 1
-        && n.starts_with(&p)
-        && !crate::phonetic::is_common(&p)
-        && !JARGON.contains(&p.as_str())
-        && !in_dictionary(&p, dict)
+    if crate::phonetic::is_common(&p) || JARGON.contains(&p.as_str()) || in_dictionary(&p, dict) {
+        return false;
+    }
+    if p.len() >= 2 && n.len() > p.len() + 1 && n.starts_with(&p) {
+        return true;
+    }
+    // Cut-off word whose trailing letter diverged by one char ("reduct reduced", "descrip
+    // describe"): uncommon, shares a 5+ char stem, shorter than the finished word, and not a
+    // mid-sentence proper noun.
+    let mid_sentence_cap = !opens
+        && prev
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .starts_with(|c: char| c.is_uppercase());
+    if mid_sentence_cap {
+        return false;
+    }
+    let shared = p.chars().zip(n.chars()).take_while(|(a, b)| a == b).count();
+    let (p_len, n_len) = (p.chars().count(), n.chars().count());
+    shared >= 5 && p_len - shared == 1 && n_len > p_len && crate::phonetic::spelled_alike(&p, &n)
 }
 
 /// True when `next` is `prev` with an ending added: "guess guessing", "make making", "run running".
@@ -119,7 +132,8 @@ fn sounds_cut_off(frags: &[&str], next: &str, dict: &Dictionary) -> bool {
 fn drop_stutters(text: &str, dict: &Dictionary) -> String {
     let mut out: Vec<&str> = Vec::new();
     for tok in text.split(' ') {
-        if out.last().is_some_and(|prev| stutters(prev, tok, dict)) {
+        let opens = out.iter().rev().skip(1).find(|t| !t.is_empty()).is_none_or(|t| t.ends_with(['.', '!', '?']));
+        if out.last().is_some_and(|prev| stutters(prev, tok, opens, dict)) {
             out.pop();
         } else if out.len() >= 2 && sounds_cut_off(&out[out.len() - 2..], tok, dict) {
             out.truncate(out.len() - 2);
@@ -1967,5 +1981,42 @@ Jeff"
         let said = "But if there is any functional question, just leave it as it is today and continue rather than stopping to ask me. Also, I want you to use the cheapest model and effort available to get the to get each security item mitigated. But if you need to use Fable V two, you have permission to do so during this audit. Don't wait and ask me.";
         let want = "But if there is any functional question, just leave it as it is today and continue rather than stopping to ask me. Also, I want you to use the cheapest model and effort available to get the to get each security item mitigated. But if you need to use Fable 5.2, you have permission to do so during this audit. Don't wait and ask me.";
         assert_eq!(clean(said, &d, &Snippets::default(), &c), want);
+    }
+
+    /// Jeff's dictation, 2026-12-11: paused mid-word ("reduct reduced") where the cut-off consonant
+    /// diverged by one letter from the finished word.
+    #[test]
+    fn jeffs_reduct_reduced_sentence_comes_out_right() {
+        let (d, c) = bare_env();
+        assert_eq!(
+            clean("I want a tighter cut, at least two hundred words reduct reduced.", &d, &Snippets::default(), &c),
+            "I want a tighter cut, at least 200 words reduced."
+        );
+        assert_eq!(
+            clean("Yeah, this is a good first draft. Thank you. I want a tighter cut, at least 200 words reduct reduced.", &d, &Snippets::default(), &c),
+            "Yeah, this is a good first draft. Thank you. I want a tighter cut, at least 200 words reduced."
+        );
+    }
+
+    #[test]
+    fn shared_stem_false_starts_drop_while_real_word_pairs_stay() {
+        let (d, c) = bare_env();
+        for (said, want) in [
+            ("At least 200 words reduct, reduced.", "At least 200 words reduced."),
+            ("Reduct reduced the size.", "Reduced the size."),
+            ("Let me descrip describe it.", "Let me describe it."),
+        ] {
+            assert_eq!(clean(said, &d, &Snippets::default(), &c), want, "{said}");
+        }
+        for keep in [
+            "The parser parsed the input.",
+            "The loader loaded the file.",
+            "Use preset presentations here.",
+            "Ask Derek dereferenced it.",
+            "It's a messy message.",
+            "That's not rev relevant.",
+        ] {
+            assert_eq!(clean(keep, &d, &Snippets::default(), &c), keep, "{keep}");
+        }
     }
 }
