@@ -260,4 +260,10 @@ mod tests {
         let text = "Hi Vanaja,\n\nThanks for the HAWB list. Delgado's team and Brinks will ship it.\nThanks, Vanaja";
         assert_eq!(screen_words(text), ["Vanaja", "Delgado", "Brinks"]);
     }
+
+    #[test]
+    fn development_labels_are_not_screen_names() {
+        let text = "Merge Merges Merged Merging Branches Commits Deploy Deployed Workflow App Prompt Vanaja";
+        assert_eq!(screen_words(text), ["Vanaja"]);
+    }
 }

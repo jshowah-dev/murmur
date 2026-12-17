@@ -41,8 +41,8 @@ fn strip_fillers(text: &str, fillers: &[String]) -> String {
 /// Words that are said twice on purpose: "I know that that works", "what it is is", "no no".
 const DOUBLED_ON_PURPOSE: &[&str] = &["that", "had", "is", "no", "bye", "very", "really"];
 const DIGIT_WORDS: &[&str] = &["zero", "oh", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
-/// Short words missing from the common-word list that still start real words: "the app approval".
-const JARGON: &[&str] = &["app", "repo", "prod", "auth", "env", "spec", "docs", "stat", "temp", "sync", "init", "ops"];
+/// Short technical terms outside the common-word list that can look like false starts.
+const JARGON: &[&str] = &["prod", "auth", "env", "spec", "docs", "stat", "temp", "init", "ops"];
 
 /// True when `prev` is a stutter of `next`: the same word again, or the start of `next` cut off.
 /// A sentence end between them is a real repeat ("Done. Done."), and a cut-off that is itself a
@@ -1276,6 +1276,23 @@ mod tests {
     /// No dictionary terms, so sound-alike matching cannot touch the words under test.
     fn bare_env() -> (Dictionary, Config) {
         (Dictionary::from_terms(vec![]), Config::default())
+    }
+
+    #[test]
+    fn merge_in_prose_keeps_its_case_next_to_a_merge_button() {
+        let dict = Dictionary::from_terms(vec![Term {
+            written: "Jira".into(),
+            spoken: vec![],
+            phonetic: true,
+        }])
+        .with_screen_words(crate::context::screen_words("Merge"));
+        assert_eq!(
+            clean(
+                "As always, whenever we have a merge, please move the associated JIRA item or items to the appropriate status, usually code complete.",
+                &dict, &Snippets::default(), &Config::default(),
+            ),
+            "As always, whenever we have a merge, please move the associated Jira item or items to the appropriate status, usually code complete."
+        );
     }
 
     fn snips() -> Snippets {
