@@ -264,6 +264,18 @@ mod ax {
         }
     }
 
+    pub(super) fn preceding(expected: &str) -> Option<String> {
+        let system = Owned(unsafe { AXUIElementCreateSystemWide() });
+        unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
+        let focused = attribute(&system, "AXFocusedUIElement")?;
+        let sel = value::<CfRange>(&attribute(&focused, "AXSelectedTextRange")?, CF_RANGE)?;
+        let length = expected.encode_utf16().count() as isize;
+        if sel.length != 0 || sel.location < length { return None; }
+        let range = CfRange { location: sel.location - length, length };
+        let param = Owned(unsafe { AXValueCreate(CF_RANGE, (&range as *const CfRange).cast()) });
+        string(&parameterized(&focused, "AXStringForRange", &param)?)
+    }
+
     pub(super) fn char_before() -> Option<char> {
         let system = Owned(unsafe { AXUIElementCreateSystemWide() });
         unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
@@ -405,6 +417,32 @@ pub fn find(target: isize) -> Option<Anchor> {
         GetWindowRect(target, &mut r).ok()?;
         non_empty(r).then_some(Anchor::Area(r))
     })
+}
+
+/// Undo is only safe to attempt when the pasted text still ends at a collapsed caret.
+pub fn follows_paste(expected: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let actual = ax::preceding(expected);
+    #[cfg(windows)]
+    let actual = preceding(expected);
+    !expected.is_empty() && actual.as_deref() == Some(expected)
+}
+
+#[cfg(windows)]
+fn preceding(expected: &str) -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let el = uia.GetFocusedElement().ok()?;
+        let tp = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let ranges = tp.GetSelection().ok()?;
+        if ranges.Length().ok()? != 1 { return None; }
+        let range = ranges.GetElement(0).ok()?;
+        if !range.GetText(1).ok()?.is_empty() { return None; }
+        let n = i32::try_from(expected.chars().count()).ok()?;
+        range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -n).ok()?;
+        Some(range.GetText(-1).ok()?.display().to_string())
+    }
 }
 
 /// The character just before the insertion point in the focused text control, if UI Automation says.

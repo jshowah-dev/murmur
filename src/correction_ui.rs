@@ -73,6 +73,7 @@ struct FixApp {
     dict: Dictionary,
     learn: Vec<(String, String)>,
     learn_for: String,
+    conflicts: Vec<String>,
     hwnd: Window,
     frame: u32,
     opened: Instant,
@@ -97,9 +98,9 @@ impl FixApp {
         if self.learn_for == self.text {
             return;
         }
-        self.learn = self
-            .dict
-            .preview_learn(&self.original, self.text.trim())
+        let (learned, conflicts) = self.dict.clone().learn_checked(&self.original, self.text.trim());
+        self.conflicts = conflicts;
+        self.learn = learned
             .into_iter()
             .map(|t| (t.spoken.last().cloned().unwrap_or_default(), t.written))
             .collect();
@@ -207,6 +208,9 @@ impl eframe::App for FixApp {
                     state.store(ui.ctx(), resp.id);
                 }
 
+                for warning in &self.conflicts {
+                    ui.label(egui::RichText::new(warning).size(12.0).color(AMBER));
+                }
                 if !self.learn.is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
@@ -324,6 +328,7 @@ fn card(initial: &str, heard_at: Option<Instant>, dict: Dictionary, anchor: Opti
                 dict,
                 learn: Vec::new(),
                 learn_for: String::new(),
+                conflicts: Vec::new(),
                 hwnd,
                 frame: 0,
                 opened: Instant::now(),

@@ -75,6 +75,7 @@ enum UpdateMsg {
     Available(update::Release),
     /// the update's download, percent
     UpdateProgress(u8),
+    Reconnecting(u8),
     Downloaded(PathBuf),
     Failed(String),
     ModelProgress(u8),
@@ -154,7 +155,15 @@ fn start_preview(cfg: &Config, dict: &Arc<Mutex<Dictionary>>, captions: crossbea
     }
     if !murmur_lib::preview::is_installed(&dir) {
         if let Some(into) = dir.parent().map(PathBuf::from) {
-            std::thread::spawn(move || download_preview(into));
+            // Toggling captions or saving settings during the first download
+            // must never start two writers on the same archive.
+            static DOWNLOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !DOWNLOADING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                std::thread::spawn(move || {
+                    download_preview(into);
+                    DOWNLOADING.store(false, std::sync::atomic::Ordering::Release);
+                });
+            }
         }
     }
     // shaped as the paste will be, minus snippets: a trigger stays as words until you let go
@@ -191,6 +200,7 @@ pub fn main() -> Result<()> {
         // each of Murmur's windows in a process of its own (`child`)
         let child: Option<fn() -> Result<()>> = match std::env::args().nth(1).as_deref() {
             Some(correction_ui::card_process::FLAG) => Some(correction_ui::card_process::run),
+            Some(crate::settings::FLAG) => Some(crate::settings::run_child),
             Some(history_ui::FLAG) => Some(history_ui::run_child),
             Some(hotkey_ui::FLAG) => Some(hotkey_ui::run_child),
             Some(about_ui::FLAG) => Some(about_ui::run_child),
@@ -301,11 +311,12 @@ pub fn main() -> Result<()> {
 
     // shared with the hotkey thread, so the picker can change the key while Murmur runs
     let ptt_vks = Arc::new(Mutex::new(cfg.ptt_vks()));
-    hotkey::spawn(ptt_vks.clone(), cfg.hands_free_max(), hk_tx);
+    let limit = Arc::new(std::sync::atomic::AtomicU64::new(cfg.hands_free_max().as_secs()));
+    hotkey::spawn(ptt_vks.clone(), limit.clone(), hk_tx);
     // the live preview's captions, from its own thread
     let (caption_tx, caption_rx) = unbounded::<String>();
-    let preview_tx = cfg.live_preview.then(|| start_preview(&cfg, &dict, caption_tx));
-    let pipeline = pipeline::spawn(cfg.clone(), dict.clone(), snippet_file, cmd_rx, msg_tx, preview_tx);
+    let mut preview_tx = cfg.live_preview.then(|| start_preview(&cfg, &dict, caption_tx.clone()));
+    let pipeline = pipeline::spawn(cfg.clone(), dict.clone(), snippet_file, cmd_rx, msg_tx, preview_tx.clone());
 
     let mut overlay = Overlay::create()?;
     let mut mote = Mote::create(cfg.message_bubbles)?;
@@ -331,6 +342,7 @@ pub fn main() -> Result<()> {
     // Independent of the caret animation and dictation messages, even with bubbles off.
     let mut update_note: Option<Mote> = None;
     let tray = Tray::create(&cfg.ptt_key_label())?;
+    tray.set_preferences(&cfg);
     let (up_tx, up_rx) = unbounded::<UpdateMsg>();
     let checker_tx = up_tx.clone();
     update::spawn_checker(move |r| {
@@ -353,7 +365,7 @@ pub fn main() -> Result<()> {
     // fed to the pipeline ahead of the live audio on key-down, so the first consonant is not
     // lost to device start-up latency.
     let mic_start = mic_at_start(cfg.mic_always_on, invite_open && card_at.is_some());
-    let mut capture = if mic_start == MicStart::Now { open_mic(&audio_tx, &lost_tx) } else { None };
+    let mut capture = if mic_start == MicStart::Now { open_mic(&audio_tx, &lost_tx, &cfg.microphone) } else { None };
     let mic_failed = mic_start == MicStart::Now && capture.is_none();
     // when the deferred mic opens: once the dot has flown to the pill and opened
     let mut mic_due = (mic_start == MicStart::AfterCarry).then(|| Instant::now() + motion::scaled(mote::FLIGHT + motion::duration::ENTER));
@@ -366,6 +378,9 @@ pub fn main() -> Result<()> {
     let mut listening = false;
     // hands-free: recording continues after the key is let go
     let mut locked = false;
+    let mut timer: Option<Mote> = None;
+    let mut timer_start = Instant::now();
+    let mut timer_second = 0;
     // the loudest chunk of the dictation, logged on release to tune the pill's meter
     let mut loudest: f32 = 0.0;
     // the last dictation's mic sent nothing but zeros: blocked, muted or the wrong device
@@ -421,9 +436,23 @@ pub fn main() -> Result<()> {
             awaiting = None;
         }
         mote.animate();
+        if let Some(note) = &mut timer {
+            if locked {
+                let elapsed = timer_start.elapsed().as_secs();
+                if elapsed != timer_second {
+                    timer_second = elapsed;
+                    let max = cfg.hands_free_max().as_secs();
+                    note.progress(Message::plain(&timer_label(elapsed, max)), elapsed as f32 / max as f32);
+                }
+                note.move_progress(overlay.above_physical(), captioning);
+            } else if note.is_speaking() {
+                note.dismiss();
+            }
+            note.animate();
+        }
         if let Some(note) = &mut update_note {
             if note.is_active() {
-                note.move_progress(overlay.above_physical(), captioning || mote.is_speaking());
+                note.move_progress_rows(overlay.above_physical(), u8::from(locked) + u8::from(captioning || mote.is_speaking()));
             }
             // Reduced motion can go straight to Hidden. Still hide the native window.
             note.animate();
@@ -438,8 +467,8 @@ pub fn main() -> Result<()> {
         if mic_due.is_some_and(|t| Instant::now() >= t) {
             mic_due = None;
             // a key-down may have opened it already; a pause opens it again on resume
-            if capture.is_none() && !paused {
-                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg.ptt_key_label());
+            if capture.is_none() && !paused && cfg.mic_always_on {
+                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
                 mic_used = Instant::now();
             }
         }
@@ -454,8 +483,8 @@ pub fn main() -> Result<()> {
                 ring.clear();
             }
             if reopen_after_loss(paused, cfg.mic_always_on, forwarding) {
-                log::info!("mic lost; reopening on the default input");
-                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg.ptt_key_label());
+                log::info!("mic lost; reopening configured input");
+                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
             }
         }
         while let Ok(chunk) = audio_rx.try_recv() {
@@ -479,6 +508,65 @@ pub fn main() -> Result<()> {
         if let Some(ev) = tray.poll() {
             let mut request_update = false;
             match ev {
+                TrayEvent::Settings | TrayEvent::TogglePreview | TrayEvent::ToggleMute | TrayEvent::PasteLast |
+                TrayEvent::History | TrayEvent::FixLast | TrayEvent::PttKey | TrayEvent::TogglePause if forwarding || expect_words => {
+                    tray.set_preferences(&cfg);
+                    tray.notify("Murmur", "Finish or cancel dictation first.");
+                }
+                TrayEvent::PasteLast => {
+                    let target = inject::foreground_hwnd();
+                    if let Some(last) = history.last() {
+                        let text = cleanup::spaced_after(caret::char_before(), &last.cleaned);
+                        match inject::paste(&text, target) {
+                            Ok(record) => history.set_last_injection(Some(record)),
+                            Err(_) => tray.notify("Murmur", "Couldn’t paste. Click a text field and try again."),
+                        }
+                    } else {
+                        tray.notify("Murmur", "No dictations in History yet.");
+                    }
+                }
+                TrayEvent::Settings | TrayEvent::TogglePreview | TrayEvent::ToggleMute => {
+                    let dialog = ev == TrayEvent::Settings;
+                    if dialog {
+                        set_ptt(&ptt_vks, Vec::new());
+                        capture.take();
+                        mic_due = None;
+                        ring.clear();
+                        while audio_rx.try_recv().is_ok() {}
+                    }
+                    let next = if dialog {
+                        crate::settings::show(&cfg)
+                    } else {
+                        let mut next = cfg.clone();
+                        if ev == TrayEvent::ToggleMute { next.mute_output = !cfg.mute_output; }
+                        else { next.live_preview = !cfg.live_preview; }
+                        Some(next)
+                    };
+                    if let Some(next) = next {
+                        match crate::settings::save(&cfg, &next) {
+                            Ok(()) => {
+                                if cfg.live_preview != next.live_preview || cfg.idle_unload_minutes != next.idle_unload_minutes ||
+                                    cfg.spoken_commands != next.spoken_commands || cfg.drop_stutters != next.drop_stutters ||
+                                    cfg.self_corrections != next.self_corrections || cfg.small_numbers_as_digits != next.small_numbers_as_digits {
+                                    preview_tx = next.live_preview.then(|| start_preview(&next, &dict, caption_tx.clone()));
+                                }
+                                cfg = next;
+                                limit.store(cfg.hands_free_max().as_secs(), std::sync::atomic::Ordering::Relaxed);
+                                mote.set_bubbles(cfg.message_bubbles);
+                                let _ = cmd_tx.send(PipelineCmd::Configure(Box::new(cfg.clone()), preview_tx.clone()));
+                            }
+                            Err(e) => tray.notify("Couldn’t save settings", &e.to_string()),
+                        }
+                    }
+                    tray.set_preferences(&cfg);
+                    if dialog {
+                        if !paused && cfg.mic_always_on {
+                            capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
+                            mic_used = Instant::now();
+                        }
+                        set_ptt(&ptt_vks, cfg.ptt_vks());
+                    }
+                }
                 TrayEvent::TogglePause => {
                     paused = !paused;
                     tray.set_paused(paused);
@@ -491,7 +579,7 @@ pub fn main() -> Result<()> {
                         capture.take();
                         ring.clear();
                     } else if cfg.mic_always_on {
-                        capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg.ptt_key_label());
+                        capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
                         mic_used = Instant::now();
                     }
                 }
@@ -501,7 +589,8 @@ pub fn main() -> Result<()> {
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
                 TrayEvent::History => {
-                    history_ui::show(history.newest_first().map(|e| (e.cleaned.clone(), e.at)).collect(), cfg.ptt_key_label());
+                    let removed = history_ui::show(history.newest_first().map(|e| (e.cleaned.clone(), e.raw.clone(), e.at)).collect(), cfg.ptt_key_label());
+                    history.remove_rows(&removed);
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
                 TrayEvent::EditDictionary => open_editor(&tray, editor::Tab::Dictionary),
@@ -587,9 +676,9 @@ pub fn main() -> Result<()> {
                     // a lookup still out from the last release must not answer for this dictation
                     unheard_pending = false;
                     if capture.is_none() {
-                        capture = open_mic(&audio_tx, &lost_tx);
+                        capture = open_mic(&audio_tx, &lost_tx, &cfg.microphone);
                         if capture.is_none() {
-                            said_in = say(&mut mote, &overlay, Message::plain(notice::MIC), overlay.centre_physical(), None);
+                            said_in = say(&mut mote, &overlay, Message::plain(if cfg.microphone.is_empty() { notice::MIC } else { "Check your microphone in Settings → Audio" }), overlay.centre_physical(), None);
                             continue;
                         }
                     }
@@ -625,6 +714,13 @@ pub fn main() -> Result<()> {
                 HotkeyEvent::Latch if forwarding => {
                     listening = true;
                     locked = true;
+                    timer_start = Instant::now();
+                    timer_second = 0;
+                    if timer.is_none() { timer = Mote::create(true).ok(); }
+                    if let Some(note) = &mut timer {
+                        note.say_progress(Message::plain(&timer_label(0, cfg.hands_free_max().as_secs())),
+                            overlay.centre_physical(), Target::Pill(overlay.above_physical()));
+                    }
                     overlay.set(OverlayState::Locked(0.0));
                 }
                 HotkeyEvent::Cancel => {
@@ -646,6 +742,7 @@ pub fn main() -> Result<()> {
                 }
                 ev @ (HotkeyEvent::Release | HotkeyEvent::Edit) => {
                     let released = Instant::now();
+                    let target = inject::foreground_hwnd();
                     let dictating = forwarding;
                     // Keep listening a moment: the last word often ends as the key comes up, and
                     // the mic still holds audio from before the release.
@@ -673,14 +770,13 @@ pub fn main() -> Result<()> {
                     forwarding = false;
                     listening = false;
                     locked = false;
-                    let _ = cmd_tx.send(if ev == HotkeyEvent::Edit { PipelineCmd::Edit(released) } else { PipelineCmd::Stop(released) });
+                    let _ = cmd_tx.send(if ev == HotkeyEvent::Edit { PipelineCmd::Edit(released, target) } else { PipelineCmd::Stop(released, target) });
                     if !cfg.mic_always_on {
                         capture.take();
                     }
                     if dictating {
                         // now, not on the pipeline's Processing: that waits for any decode still running
                         overlay.set(OverlayState::Processing);
-                        let target = inject::foreground_hwnd();
                         awaiting = Some(target);
                         expect_words = true;
                         caret_pending = true;
@@ -731,7 +827,7 @@ pub fn main() -> Result<()> {
         }
         while let Ok(m) = msg_rx.try_recv() {
             let m = match m {
-                PipelineMsg::Replace(e) => PipelineMsg::Done(correction::replace_last(&mut history, e)),
+                PipelineMsg::Replace(e, target) => PipelineMsg::Done(correction::replace_last(&mut history, e, target)),
                 m => m,
             };
             match m {
@@ -776,7 +872,7 @@ pub fn main() -> Result<()> {
                         setup_ui::mark_welcomed();
                     }
                 }
-                PipelineMsg::Scratch { undo } => {
+                PipelineMsg::Scratch { undo, target } => {
                     captioning = false;
                     caption.hide();
                     overlay.set(resting(paused));
@@ -785,7 +881,7 @@ pub fn main() -> Result<()> {
                     expect_words = false;
                     unheard_pending = false;
                     let said = match undo {
-                        true if correction::scratch_last(&mut history) => SCRATCHED,
+                        true if correction::scratch_last(&mut history, target) => SCRATCHED,
                         true => NOTHING_TO_SCRATCH,
                         false => SCRATCHED,
                     };
@@ -809,7 +905,7 @@ pub fn main() -> Result<()> {
                 }
                 // the dictation goes on with the previous version, so its landing is left alone
                 PipelineMsg::FileProblem(p) => tray.show(&notice::reload_balloon(&p)),
-                PipelineMsg::Replace(_) => {} // turned into Done above
+                PipelineMsg::Replace(..) => {} // turned into Done above
             }
         }
         while let Ok(m) = up_rx.try_recv() {
@@ -831,6 +927,7 @@ pub fn main() -> Result<()> {
                         }
                     }
                 }
+                UpdateMsg::Reconnecting(p) => show_progress(&tray, &mut update_note, &format!("Reconnecting… · {p}%"), p),
                 UpdateMsg::UpdateProgress(p) => {
                     if let Some(tag) = offer.in_progress() {
                         show_progress(&tray, &mut update_note, &updating(tag, p), p);
@@ -892,7 +989,7 @@ pub fn main() -> Result<()> {
                 invite_at = to;
             }
             let mins = cfg.idle_unload_minutes;
-            if mins > 0 && capture.is_some() && !forwarding && mic_used.elapsed() > Duration::from_secs(mins * 60) {
+            if mins > 0 && capture.is_some() && !forwarding && mic_used.elapsed() > cfg.idle_unload() {
                 log::info!("closing mic after idle");
                 capture.take();
                 ring.clear();
@@ -969,9 +1066,9 @@ fn unheard_text(silent_mic: bool) -> &'static str {
 fn not_pasted() -> &'static str {
     #[cfg(target_os = "macos")]
     if !platform::accessibility_trusted(false) {
-        return "Allow Murmur in Accessibility to paste. It's on the clipboard.";
+        return "Allow Murmur in Accessibility to paste. Text saved in History.";
     }
-    "Couldn't paste that. It's in History."
+    "Saved in History. Choose Paste last dictation to retry."
 }
 const SCRATCHED: &str = "Scratched";
 /// The last dictation is over a minute old, typed in, or in another window: one undo can't take it out.
@@ -1121,8 +1218,8 @@ fn reopen_after_loss(paused: bool, always_on: bool, forwarding: bool) -> bool {
     !paused && (always_on || forwarding)
 }
 
-fn open_mic(audio_tx: &crossbeam_channel::Sender<Vec<f32>>, lost_tx: &crossbeam_channel::Sender<()>) -> Option<audio::Capture> {
-    match audio::Capture::start(audio_tx.clone(), lost_tx.clone()) {
+fn open_mic(audio_tx: &crossbeam_channel::Sender<Vec<f32>>, lost_tx: &crossbeam_channel::Sender<()>, microphone: &str) -> Option<audio::Capture> {
+    match audio::Capture::start_on(audio_tx.clone(), lost_tx.clone(), microphone) {
         Ok(c) => Some(c),
         Err(e) => {
             log::error!("open mic: {e:#}");
@@ -1137,13 +1234,26 @@ fn open_mic_or_balloon(
     audio_tx: &crossbeam_channel::Sender<Vec<f32>>,
     lost_tx: &crossbeam_channel::Sender<()>,
     tray: &Tray,
-    key: &str,
+    cfg: &Config,
 ) -> Option<audio::Capture> {
-    let c = open_mic(audio_tx, lost_tx);
+    let c = open_mic(audio_tx, lost_tx, &cfg.microphone);
     if c.is_none() {
-        tray.show(&notice::mic_balloon(key));
+        tray.show(&notice::mic_balloon(&cfg.ptt_key_label()));
     }
     c
+}
+
+fn timer_label(elapsed: u64, max: u64) -> String {
+    let left = max.saturating_sub(elapsed);
+    let time = format!("{}:{:02}", elapsed / 60, elapsed % 60);
+    if left <= 15 { format!("{time} · Stops in {left}s") } else { format!("Hands-free · {time}") }
+}
+
+#[test]
+fn timer_warns_only_near_the_limit() {
+    assert_eq!(timer_label(61, 300), "Hands-free · 1:01");
+    assert_eq!(timer_label(285, 300), "4:45 · Stops in 15s");
+    assert_eq!(timer_label(301, 300), "5:01 · Stops in 0s");
 }
 
 fn resting(paused: bool) -> OverlayState {
@@ -1164,14 +1274,13 @@ fn start_update(r: update::Release, tray: &Tray, tx: &crossbeam_channel::Sender<
     }
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let mut last = 0;
-        let msg = match update::download(&r, &update::download_dir(), &mut |n| {
+        let last = std::cell::Cell::new(0);
+        let msg = match update::download_with_retry_notice(&r, &update::download_dir(), &mut |n| {
             let p = percent(n, r.setup_size);
-            if p != last {
-                last = p;
+            if last.replace(p) != p {
                 let _ = tx.send(UpdateMsg::UpdateProgress(p));
             }
-        }) {
+        }, &mut || { let _ = tx.send(UpdateMsg::Reconnecting(last.get())); }) {
             Ok(path) => UpdateMsg::Downloaded(path),
             Err(e) => UpdateMsg::Failed(update::failure_text(&e)),
         };

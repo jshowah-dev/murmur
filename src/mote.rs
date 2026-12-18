@@ -636,6 +636,10 @@ impl Mote {
         Ok(Mote { surface, flight: Flight::new(reduced_motion()), shown: false, scale, unit, px_scale, dot, layout: None, last: None, bubbles, notes: Vec::new() })
     }
 
+    pub(crate) fn set_bubbles(&mut self, enabled: bool) {
+        self.bubbles = enabled;
+    }
+
     /// Without bubbles a message becomes a note to notify, and a mote waiting at the caret fades.
     /// True when it was taken that way.
     fn noted(&mut self, m: &Message) -> bool {
@@ -715,7 +719,11 @@ impl Mote {
 
     /// The caption and ordinary messages get the row nearest the pill.
     pub(crate) fn move_progress(&mut self, pill: Pt, stacked: bool) {
-        let at = progress_anchor(pill, self.scale, stacked);
+        self.move_progress_rows(pill, u8::from(stacked));
+    }
+
+    pub(crate) fn move_progress_rows(&mut self, pill: Pt, rows: u8) {
+        let at = progress_anchor(pill, self.scale * f32::from(rows), rows != 0);
         if self.flight.move_progress(self.px(at)) {
             self.layout = None;
         }

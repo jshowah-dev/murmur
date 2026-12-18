@@ -21,6 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForeground
 pub enum TrayEvent {
     TogglePause,
     FixLast,
+    PasteLast,
+    Settings,
+    TogglePreview,
+    ToggleMute,
     History,
     EditDictionary,
     EditSnippets,
@@ -43,11 +47,13 @@ pub struct Tray {
     fix: MenuItem,
     ptt: MenuItem,
     autostart: CheckMenuItem,
+    preview: CheckMenuItem,
+    mute: CheckMenuItem,
     update: MenuItem,
     model: MenuItem,
     /// whether (model, update) are in the menu
     shown: Cell<(bool, bool)>,
-    ids: [(MenuId, TrayEvent); 13],
+    ids: [(MenuId, TrayEvent); 17],
     /// what a click on the balloon on screen does
     click: RefCell<BalloonClick>,
     /// (paused, live) as the icon shows them
@@ -55,7 +61,7 @@ pub struct Tray {
 }
 
 /// Menu position of "Help" before any optional item is added.
-const HELP_AT: usize = 10;
+const HELP_AT: usize = 14;
 
 /// Where the model and update items go when shown: above Help, model first.
 fn extras_positions(model: bool, update: bool) -> (Option<usize>, Option<usize>) {
@@ -120,6 +126,10 @@ impl Tray {
         let menu = Menu::new();
         let pause = MenuItem::new("Pause", true, None);
         let fix = MenuItem::new(fix_item_label(ptt_label), true, None);
+        let paste = MenuItem::new("Paste last dictation", true, None);
+        let preview = CheckMenuItem::new("Live captions", true, false, None);
+        let mute = CheckMenuItem::new("Mute while recording", true, false, None);
+        let settings = MenuItem::new("Settings…", true, None);
         let hist = MenuItem::new("History…", true, None);
         let dict = MenuItem::new("Dictionary…", true, None);
         let snip = MenuItem::new("Snippets…", true, None);
@@ -132,10 +142,14 @@ impl Tray {
         // not in the menu until there's something to offer
         let update = MenuItem::new("Update", true, None);
         let model = MenuItem::new("Download new speech model", true, None);
-        menu.append_items(&[&pause, &fix, &hist, &PredefinedMenuItem::separator(), &dict, &snip, &ptt, &cfg, &autostart, &PredefinedMenuItem::separator(), &help, &about, &quit])?;
+        menu.append_items(&[&pause, &paste, &fix, &hist, &PredefinedMenuItem::separator(), &dict, &snip, &preview, &mute, &settings, &ptt, &cfg, &autostart, &PredefinedMenuItem::separator(), &help, &about, &quit])?;
         let ids = [
             (pause.id().clone(), TrayEvent::TogglePause),
             (fix.id().clone(), TrayEvent::FixLast),
+            (paste.id().clone(), TrayEvent::PasteLast),
+            (preview.id().clone(), TrayEvent::TogglePreview),
+            (mute.id().clone(), TrayEvent::ToggleMute),
+            (settings.id().clone(), TrayEvent::Settings),
             (hist.id().clone(), TrayEvent::History),
             (dict.id().clone(), TrayEvent::EditDictionary),
             (snip.id().clone(), TrayEvent::EditSnippets),
@@ -164,7 +178,7 @@ impl Tray {
         #[cfg(target_os = "macos")]
         crate::platform::init_notifications(&BALLOON_CLICKED);
         let shows = Cell::new((false, false));
-        Ok(Tray { _icon, menu, pause, fix, ptt, autostart, update, model, shown: Cell::new((false, false)), ids, click: RefCell::new(BalloonClick::Nothing), shows })
+        Ok(Tray { _icon, menu, pause, fix, ptt, autostart, preview, mute, update, model, shown: Cell::new((false, false)), ids, click: RefCell::new(BalloonClick::Nothing), shows })
     }
 
     pub fn poll(&self) -> Option<TrayEvent> {
@@ -215,6 +229,11 @@ impl Tray {
             // SAFETY: the pill's content view, which lives as long as the pill
             unsafe { self.menu.show_context_menu_for_nsview(owner.0 as *const std::ffi::c_void, None) };
         }
+    }
+
+    pub fn set_preferences(&self, cfg: &crate::config::Config) {
+        self.preview.set_checked(cfg.live_preview);
+        self.mute.set_checked(cfg.mute_output);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -450,11 +469,11 @@ mod tests {
 
     #[test]
     fn optional_items_sit_above_help() {
-        // Pause, Fix last, History, ─, Dictionary, Snippets, Push-to-talk key, Config, Start with Windows, ─, [model], [update], Help, About, Quit
+        // Fourteen fixed items precede the optional model and update items.
         assert_eq!(extras_positions(false, false), (None, None));
-        assert_eq!(extras_positions(false, true), (None, Some(10)));
-        assert_eq!(extras_positions(true, false), (Some(10), None));
-        assert_eq!(extras_positions(true, true), (Some(10), Some(11)));
+        assert_eq!(extras_positions(false, true), (None, Some(14)));
+        assert_eq!(extras_positions(true, false), (Some(14), None));
+        assert_eq!(extras_positions(true, true), (Some(14), Some(15)));
     }
 
     #[cfg(windows)]

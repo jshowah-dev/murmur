@@ -20,6 +20,7 @@ pub struct FixOutcome {
     pub learned: Vec<(String, String)>,
     /// the correction went to the clipboard for you to paste
     pub copied: bool,
+    pub copy_failed: bool,
     /// the correction replaced the dictation in place
     pub replaced: bool,
     /// dictionary.toml couldn't be read, so nothing was learned
@@ -43,6 +44,7 @@ fn shorten(term: &str) -> String {
 
 /// What the mote says after fix-last, or None when nothing was changed.
 pub(crate) fn fix_message(o: &FixOutcome) -> Option<Message> {
+    if o.copy_failed { return Some(Message::plain("Couldn’t copy. Correction saved in History.")); }
     if o.nothing_to_fix {
         return Some(Message::plain("Nothing to fix yet"));
     }
@@ -82,13 +84,17 @@ pub fn fix_last(history: &mut History, dict: &Arc<Mutex<Dictionary>>, keep_corpu
         return FixOutcome { nothing_to_fix: true, ..Default::default() };
     };
     let target_hwnd = inject::foreground_hwnd();
+    // The macOS card runs separately and loads its own dictionary.
+    #[cfg(target_os = "macos")]
+    let snapshot = Dictionary::default();
+    #[cfg(windows)]
     let snapshot = dict.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let heard_at = last.inject.as_ref().map(|r| r.at);
     let (edited, card) = correction_ui::show(&last.cleaned, heard_at, snapshot, target_hwnd);
     let mut out = FixOutcome { card, ..Default::default() };
     let Some(edited) = edited else { return out };
     let edited = edited.trim().to_string();
-    if edited == last.cleaned {
+    if edited.is_empty() || edited == last.cleaned {
         return out;
     }
     if keep_corpus {
@@ -113,9 +119,11 @@ pub fn fix_last(history: &mut History, dict: &Arc<Mutex<Dictionary>>, keep_corpu
             }
         }
     }
-    let replaced = paste_or_copy_correction(history, &last, target_hwnd, edited);
-    out.replaced = replaced;
-    out.copied = !replaced;
+    match paste_or_copy_correction(history, &last, target_hwnd, edited) {
+        Ok(true) => out.replaced = true,
+        Ok(false) => out.copied = true,
+        Err(_) => out.copy_failed = true,
+    }
     out
 }
 
@@ -127,47 +135,51 @@ fn pasted_here(e: &crate::history::Entry, hwnd: isize) -> bool {
 
 /// "Scratch that" said on its own: undoes the last dictation's paste when it is fresh and in the
 /// window in front. Returns whether it did.
-pub fn scratch_last(history: &mut History) -> bool {
-    let fresh = history.last().is_some_and(|e| pasted_here(e, inject::foreground_hwnd()));
-    if fresh {
-        inject::undo();
+pub fn scratch_last(history: &mut History, target: isize) -> bool {
+    let fresh = history.last().is_some_and(|e| pasted_here(e, target)
+        && inject::check_target(target).is_ok() && crate::caret::follows_paste(&e.cleaned)
+        && inject::check_target(target).is_ok());
+    if fresh && inject::undo().is_ok() {
         history.pop_last();
+        return true;
     }
-    fresh
+    false
 }
 
 /// "Scratch that. <new text>": takes the last dictation back out as `scratch_last` does, then
 /// pastes `e` in its place (or just pastes it, when the last one is stale).
-pub fn replace_last(history: &mut History, mut e: crate::history::Entry) -> crate::history::Entry {
-    if scratch_last(history) {
+pub fn replace_last(history: &mut History, mut e: crate::history::Entry, target: isize) -> crate::history::Entry {
+    if scratch_last(history, target) {
         std::thread::sleep(Duration::from_millis(100));
     }
     // read after the undo: the caret now sits where the scratched text began
     let pasted = crate::cleanup::spaced_after(crate::caret::char_before(), &e.cleaned);
-    e.inject = inject::paste(&pasted).map_err(|err| log::error!("paste: {err:#}")).ok();
+    e.inject = inject::paste(&pasted, target).map_err(|err| log::error!("paste: {err:#}")).ok();
     e
 }
 
 /// Replaces the last dictation in place when it's fresh, else puts the correction on the
 /// clipboard. Returns whether it replaced.
-fn paste_or_copy_correction(history: &mut History, last: &crate::history::Entry, target_hwnd: isize, edited: String) -> bool {
+fn paste_or_copy_correction(history: &mut History, last: &crate::history::Entry, target_hwnd: isize, edited: String) -> anyhow::Result<bool> {
     if pasted_here(last, target_hwnd) {
         // the dialog took focus; hand it back to the target before undo+paste
         crate::platform::focus_target(target_hwnd);
         std::thread::sleep(Duration::from_millis(150));
-        if inject::foreground_hwnd() == target_hwnd {
-            match inject::undo_then_paste(&edited) {
-                Ok(_) => {
+        if inject::foreground_hwnd() == target_hwnd && crate::caret::follows_paste(&last.cleaned) {
+            match inject::undo_then_paste(&edited, target_hwnd) {
+                Ok(record) => {
+                    history.set_last_injection(Some(record));
                     history.replace_last_cleaned(edited);
-                    return true;
+                    return Ok(true);
                 }
                 Err(e) => log::error!("replace: {e}"),
             }
         }
     }
-    let _ = inject::set_clipboard_text(&edited);
+    history.set_last_injection(None);
+    let copied = inject::set_clipboard_text(&edited);
     history.replace_last_cleaned(edited);
-    false
+    copied.map(|_| false)
 }
 
 #[cfg(test)]
@@ -189,6 +201,21 @@ mod tests {
             reason: "expected `=`.".into(),
             effect: crate::notice::Effect::CorrectionsOff,
         })
+    }
+
+    #[test]
+    fn correction_only_considers_fresh_pastes_in_the_original_target() {
+        use crate::history::{Entry, InjectRecord};
+        let now = std::time::Instant::now();
+        let mut entry = Entry { raw: "a".into(), cleaned: "a".into(), inject: None, at: now };
+        assert!(!pasted_here(&entry, 9));
+        for (method, age, target, eligible) in [
+            (InjectMethod::Paste, 1, 9, true), (InjectMethod::Paste, 1, 8, false),
+            (InjectMethod::Typed, 1, 9, false), (InjectMethod::Paste, 61, 9, false),
+        ] {
+            entry.inject = Some(InjectRecord { hwnd: 9, at: now - Duration::from_secs(age), method });
+            assert_eq!(pasted_here(&entry, target), eligible);
+        }
     }
 
     #[test]

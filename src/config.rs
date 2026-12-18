@@ -25,6 +25,8 @@ pub struct Config {
     /// Keep the mic open between dictations so the first consonant is not lost to device
     /// start-up. It closes after `idle_unload_minutes` without a dictation. false = open on press.
     pub mic_always_on: bool,
+    /// Empty follows the system input. Otherwise a persistent CPAL device ID.
+    pub microphone: String,
     /// Mute the default speaker while the PTT key is held (Spotify, YouTube ...).
     pub mute_output: bool,
     /// Hands-free (double-tap) recordings stop and paste after this many minutes.
@@ -80,6 +82,7 @@ impl Default for Config {
             drop_stutters: true,
             self_corrections: true,
             mic_always_on: true,
+            microphone: String::new(),
             mute_output: true,
             hands_free_max_minutes: 5,
             debug_log: false,
@@ -448,14 +451,14 @@ impl Config {
         ptt_label_of(&self.ptt_vks()).unwrap_or_default()
     }
 
-    /// Length cap for a hands-free recording; at least one minute.
     /// How long the models may sit idle before they're unloaded; zero = never.
     pub fn idle_unload(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.idle_unload_minutes * 60)
+        std::time::Duration::from_secs(self.idle_unload_minutes.saturating_mul(60))
     }
 
+    /// Hands-free recordings run for at least one minute before the automatic stop.
     pub fn hands_free_max(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.hands_free_max_minutes.max(1) * 60)
+        std::time::Duration::from_secs(self.hands_free_max_minutes.max(1).saturating_mul(60))
     }
 
     /// `threads` if set, else one per core up to 8. `threads = 8` counts as unset: releases

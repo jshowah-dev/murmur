@@ -678,7 +678,9 @@ mod tests {
         let d = data(1000);
         let (url, seen) = serve(d.clone(), Mode::InterruptFirst);
         let dir = tmp("resume installer");
-        let path = crate::update::download_installer(&asset_for(&url, &d), &dir, &mut |_| {}).unwrap();
+        let mut retries = 0;
+        let path = crate::update::download_installer(&asset_for(&url, &d), &dir, &mut |_| {}, &mut || retries += 1).unwrap();
+        assert_eq!(retries, 1);
         assert_eq!(fs::read(path).unwrap(), d);
         assert_eq!(ranges(&seen), [Some((0, 999)), Some((10, 999))]);
     }
@@ -687,7 +689,7 @@ mod tests {
     fn installer_only_retries_once() {
         let d = data(1000);
         let (url, seen) = serve(d.clone(), Mode::Empty206);
-        let err = crate::update::download_installer(&asset_for(&url, &d), &tmp("installer stall"), &mut |_| {}).unwrap_err();
+        let err = crate::update::download_installer(&asset_for(&url, &d), &tmp("installer stall"), &mut |_| {}, &mut || {}).unwrap_err();
         assert!(matches!(err, FetchError::Interrupted(_)));
         assert_eq!(ranges(&seen).len(), 2);
     }

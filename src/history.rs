@@ -51,8 +51,21 @@ impl History {
     pub(crate) fn len(&self) -> usize {
         self.items.len()
     }
+    /// The modal history window lists entries newest first. Never let deletion
+    /// expose an older paste as the next automatic undo target.
+    pub fn remove_rows(&mut self, rows: &[usize]) {
+        let mut index = self.items.len();
+        self.items.retain(|_| { index -= 1; !rows.contains(&index) });
+        if rows.contains(&0) {
+            if let Some(last) = self.items.back_mut() { last.inject = None; }
+        }
+    }
+
     pub fn pop_last(&mut self) -> Option<Entry> {
         self.items.pop_back()
+    }
+    pub fn set_last_injection(&mut self, record: Option<InjectRecord>) {
+        if let Some(last) = self.items.back_mut() { last.inject = record; }
     }
     pub fn replace_last_cleaned(&mut self, text: String) {
         if let Some(e) = self.items.back_mut() {
@@ -75,6 +88,20 @@ mod tests {
         history.push(e("one"));
         history.push(e("two"));
         assert!(history.last().is_none());
+    }
+
+    #[test]
+    fn delete_by_display_order() {
+        let mut h = History::new(4);
+        for text in ["a", "b", "c"] {
+            h.push(e(text));
+            h.set_last_injection(Some(InjectRecord { hwnd: 1, at: Instant::now(), method: InjectMethod::Paste }));
+        }
+        h.remove_rows(&[0, 2]);
+        assert!(h.last().unwrap().inject.is_none());
+        assert_eq!(h.last().unwrap().cleaned, "b");
+        h.remove_rows(&[0]);
+        assert!(h.last().is_none());
     }
 
     #[test]

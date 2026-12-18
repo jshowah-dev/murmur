@@ -24,8 +24,21 @@ fn ago(secs: u64) -> String {
     }
 }
 
+#[derive(Default)]
+struct View {
+    query: String,
+    original: bool,
+    expanded: Option<usize>,
+    confirm_clear: bool,
+    removed: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    copy_failed: bool,
+}
+
+type Row = (String, String, Instant);
+
 struct HistoryApp {
-    items: Vec<(String, Instant)>,
+    view: View,
+    items: Vec<Row>,
     hwnd: Window,
     frame: u32,
     was_focused: bool,
@@ -72,6 +85,7 @@ impl HistoryApp {
             ctx.request_repaint_after(flash().saturating_sub(at.elapsed()));
         }
 
+        let empty = self.items.len() == self.view.removed.borrow().len();
         let card = Frame::new()
             .fill(BG)
             .stroke(Stroke::new(1.0, BORDER))
@@ -83,7 +97,7 @@ impl HistoryApp {
                     ui.add_space(6.0);
                     let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 4.0, GREEN);
-                    let head = if self.items.is_empty() { "History" } else { "History · click to copy" };
+                    let head = if empty { "History" } else { "History · click to copy" };
                     ui.label(egui::RichText::new(head).size(12.0).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0);
@@ -92,7 +106,23 @@ impl HistoryApp {
                     });
                 });
                 ui.add_space(6.0);
-                if self.items.is_empty() {
+                if !empty {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.view.query).hint_text("Search history").desired_width(155.0));
+                        if ui.selectable_label(!self.view.original, "Formatted").clicked() { self.view.original = false; self.copied = None; }
+                        if ui.selectable_label(self.view.original, "Original").clicked() { self.view.original = true; self.copied = None; }
+                        if ui.button(if self.view.confirm_clear { "Clear all?" } else { "Clear" }).clicked() {
+                            if self.view.confirm_clear {
+                                *self.view.removed.borrow_mut() = (0..self.items.len()).collect();
+                            }
+                            self.view.confirm_clear = !self.view.confirm_clear;
+                        }
+                        if self.view.confirm_clear && ui.small_button("Cancel").clicked() { self.view.confirm_clear = false; }
+                    });
+                    if self.view.copy_failed { ui.label("Clipboard unavailable. Try again."); }
+                    ui.add_space(5.0);
+                }
+                if empty {
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
                         ui.label(egui::RichText::new(format!("Nothing dictated yet. Hold {} and speak.", self.key)).size(15.0).color(TEXT));
@@ -100,7 +130,13 @@ impl HistoryApp {
                     ui.add_space(6.0);
                 }
                 egui::ScrollArea::vertical().max_height(MAX_LIST).auto_shrink([false, true]).show(ui, |ui| {
-                    for (i, (text, at)) in self.items.iter().enumerate() {
+                    let query = self.view.query.trim().to_lowercase();
+                    let mut found = false;
+                    for (i, (cleaned, raw, at)) in self.items.iter().enumerate() {
+                        let text = if self.view.original { raw } else { cleaned };
+                        if self.view.removed.borrow().contains(&i) || (!query.is_empty() && !text.to_lowercase().contains(&query)) { continue; }
+                        found = true;
+                        let expanded = self.view.expanded == Some(i);
                         let id = ui.scope_id().with(("row", i));
                         let hovered = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
                         let row = Frame::new()
@@ -111,6 +147,13 @@ impl HistoryApp {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(ago(at.elapsed().as_secs())).size(11.0).color(MUTED));
+                                    if ui.small_button(if expanded { "Collapse" } else { "Expand" }).clicked() {
+                                        self.view.expanded = (!expanded).then_some(i);
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        self.view.removed.borrow_mut().push(i);
+                                        ctx.request_repaint();
+                                    }
                                     if flashing.is_some_and(|(k, _)| k == i) {
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             ui.label(egui::RichText::new("Copied").size(11.0).color(GREEN));
@@ -122,24 +165,25 @@ impl HistoryApp {
                                     TextFormat { font_id: FontId::proportional(15.0), color: TEXT, ..Default::default() },
                                 );
                                 job.wrap.max_width = ui.available_width();
-                                job.wrap.max_rows = 3;
+                                if !expanded { job.wrap.max_rows = 3; }
                                 job.wrap.overflow_character = Some('…');
-                                ui.add(egui::Label::new(job).selectable(false));
+                                ui.add(egui::Label::new(job).selectable(false).sense(egui::Sense::click()))
                             })
-                            .response
-                            .interact(egui::Sense::click());
+                            .inner;
                         if row.hovered() != hovered {
                             ctx.data_mut(|d| d.insert_temp(id, row.hovered()));
                             ctx.request_repaint();
                         }
                         if row.clicked() {
+                            self.view.copy_failed = false;
                             match crate::inject::set_clipboard_text(text) {
                                 Ok(()) => self.copied = Some((i, Instant::now())),
-                                Err(e) => log::error!("history copy: {e}"),
+                                Err(e) => { self.view.copy_failed = true; log::error!("history copy: {e}"); }
                             }
                             ctx.request_repaint();
                         }
                     }
+                    if !found && !empty { ui.label("No matching dictations"); }
                 });
             });
 
@@ -153,13 +197,13 @@ impl HistoryApp {
 }
 
 /// Shows recent dictations, newest first, centred on screen. Blocks until closed.
-pub fn show(items: Vec<(String, Instant)>, key: String) {
+pub fn show(items: Vec<Row>, key: String) -> Vec<usize> {
     #[cfg(windows)]
-    window(items, key);
+    { window(items, key) }
     #[cfg(target_os = "macos")]
     {
-        let items = items.into_iter().map(|(t, at)| (t, at.elapsed().as_millis() as u64)).collect();
-        let _: Option<bool> = crate::child::ask(FLAG, &Request { items, key });
+        let items = items.into_iter().map(|(t, raw, at)| (t, raw, at.elapsed().as_millis() as u64)).collect();
+        crate::child::ask(FLAG, &Request { items, key }).unwrap_or_default()
     }
 }
 
@@ -171,7 +215,7 @@ pub const FLAG: &str = "--history";
 #[cfg(target_os = "macos")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Request {
-    items: Vec<(String, u64)>,
+    items: Vec<(String, String, u64)>,
     key: String,
 }
 
@@ -180,13 +224,14 @@ struct Request {
 pub fn run_child() -> anyhow::Result<()> {
     crate::child::serve(|r: Request| {
         let now = Instant::now();
-        let items = r.items.into_iter().map(|(t, ms)| (t, now.checked_sub(Duration::from_millis(ms)).unwrap_or(now))).collect();
-        window(items, r.key);
-        None::<bool>
+        let items = r.items.into_iter().map(|(t, raw, ms)| (t, raw, now.checked_sub(Duration::from_millis(ms)).unwrap_or(now))).collect();
+        Some(window(items, r.key))
     })
 }
 
-fn window(items: Vec<(String, Instant)>, key: String) {
+fn window(items: Vec<Row>, key: String) -> Vec<usize> {
+    let view = View::default();
+    let removed = view.removed.clone();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Murmur — history")
@@ -206,12 +251,13 @@ fn window(items: Vec<(String, Instant)>, key: String) {
             dark_theme(&cc.egui_ctx);
             load_system_font(&cc.egui_ctx);
             let hwnd = platform::window_of(cc);
-            Ok(Box::new(HistoryApp { items, hwnd, frame: 0, was_focused: false, copied: None, closing: false, height: 0.0, key }))
+            Ok(Box::new(HistoryApp { view, items, hwnd, frame: 0, was_focused: false, copied: None, closing: false, height: 0.0, key }))
         }),
     );
     if let Err(e) = r {
         log::error!("history window: {e}");
     }
+    removed.take()
 }
 
 #[cfg(test)]
@@ -221,7 +267,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_request_crosses_to_the_child() {
-        let r = Request { items: vec![("first\nline \"quoted\"".into(), 1500), ("".into(), 0)], key: "Right Option".into() };
+        let r = Request { items: vec![("first\nline \"quoted\"".into(), "raw".into(), 1500), ("".into(), "".into(), 0)], key: "Right Option".into() };
         assert_eq!(crate::child::round_trip(&r), Some(r));
     }
 
@@ -232,7 +278,7 @@ mod tests {
 
     /// Past the frame that takes focus, so a test doesn't.
     fn app() -> HistoryApp {
-        HistoryApp { items: vec![("hello there".into(), Instant::now())], hwnd: Window::default(), frame: 5, was_focused: false, copied: None, closing: false, height: 0.0, key: "Right Ctrl".into() }
+        HistoryApp { view: View::default(), items: vec![("hello there".into(), "um hello there".into(), Instant::now())], hwnd: Window::default(), frame: 5, was_focused: false, copied: None, closing: false, height: 0.0, key: "Right Ctrl".into() }
     }
 
     /// Runs one frame, returning the text drawn and whether the window asked to close.
@@ -266,6 +312,19 @@ mod tests {
         let (text, close) = frame(&ctx, &mut app, vec![]);
         assert!(!close, "asks to close once");
         assert!(text.iter().any(|t| t == "hello there"), "next frame drew {text:?}");
+    }
+
+    #[test]
+    fn history_filters_the_selected_version_and_hides_deleted_rows() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.view.query = "UM".into();
+        frame(&ctx, &mut app, vec![]);
+        assert!(frame(&ctx, &mut app, vec![]).0.iter().any(|s| s == "No matching dictations"));
+        app.view.original = true;
+        assert!(frame(&ctx, &mut app, vec![]).0.iter().any(|s| s == "um hello there"));
+        app.view.removed.borrow_mut().push(0);
+        assert!(frame(&ctx, &mut app, vec![]).0.iter().all(|s| s != "um hello there"));
     }
 
     #[test]

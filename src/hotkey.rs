@@ -53,7 +53,7 @@ enum Phase {
 /// Push-to-talk state machine, fed one key snapshot per poll.
 /// Down fires immediately on key-down (unless Shift is held) so capture starts early;
 /// Press is reported only after MIN_HOLD; a release before MIN_HOLD sends Cancel instead of Release.
-/// Shift at any point during the hold means FixLast instead of a recording; Control means the
+/// Shift during the initial chord means FixLast instead of a recording; Control means the
 /// recording ends in Edit instead of Release.
 /// A second press within DOUBLE_TAP of a cancelled tap sends Down + Latch; while latched, a press
 /// sends Release, Esc sends Cancel, and `max` after latching sends Release.
@@ -90,10 +90,14 @@ impl Machine {
                 }
             }
             p @ Phase::Idle { .. } => p,
+            Phase::Held { sent_down: true, .. } if i.esc => {
+                out.push(Cancel);
+                Phase::WaitUp
+            }
             Phase::Held { t0, mut shift, ctrl, mut sent_down, mut sent_press } if i.ptt => {
-                // Shift is often reported a poll or two late; any Shift during the hold
-                // turns the press into fix-last and abandons the capture.
-                if !shift && i.shift {
+                // Allow a modifier to land a poll late, but never change an established recording.
+                let chord = now.duration_since(t0) < MIN_HOLD;
+                if chord && !shift && i.shift {
                     shift = true;
                     log::info!("shift seen during hold");
                     if sent_down {
@@ -107,7 +111,7 @@ impl Machine {
                     sent_press = true;
                 }
                 // Control too may land a poll late
-                Phase::Held { t0, shift, ctrl: ctrl || i.ctrl, sent_down, sent_press }
+                Phase::Held { t0, shift, ctrl: ctrl || (chord && i.ctrl), sent_down, sent_press }
             }
             Phase::Held { shift, ctrl, sent_press, .. } => {
                 if shift {
@@ -131,7 +135,7 @@ impl Machine {
                 out.push(Release);
                 Phase::WaitUp
             }
-            Phase::Latched { armed: false, .. } if i.ptt && i.shift => {
+            Phase::Latched { armed: false, since } if i.ptt && i.shift && now.duration_since(since) < MIN_HOLD => {
                 // Shift on the latching press still means fix-last.
                 out.push(Cancel);
                 Phase::Held { t0: now, shift: true, ctrl: false, sent_down: false, sent_press: false }
@@ -181,20 +185,23 @@ fn all_down(vks: &[u16], down: impl Fn(u16) -> bool) -> bool {
 
 /// `ptt_vks` is read on every poll, so storing other keys (or none, to stop listening) takes
 /// effect at once.
-pub fn spawn(ptt_vks: Arc<Mutex<Vec<u16>>>, max: Duration, tx: Sender<HotkeyEvent>) -> JoinHandle<()> {
+pub fn spawn(ptt_vks: Arc<Mutex<Vec<u16>>>, max: Arc<std::sync::atomic::AtomicU64>, tx: Sender<HotkeyEvent>) -> JoinHandle<()> {
     thread::Builder::new()
         .name("hotkey".into())
         .spawn(move || {
-            let mut m = Machine::new(max);
+            let limit = || Duration::from_secs(max.load(std::sync::atomic::Ordering::Relaxed));
+            let mut m = Machine::new(limit());
             loop {
-                let (ptt, ctrl_key) = ptt_vks.lock().map(|vks| (all_down(&vks, down), is_control(&vks))).unwrap_or((false, false));
+                m.max = limit();
+                let (ptt, ctrl_key, shift_key) = ptt_vks.lock().map(|vks| (all_down(&vks, down), is_control(&vks),
+                    vks.iter().any(|v| matches!(*v, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)))).unwrap_or_default();
                 // a Control push-to-talk key holds Control on every dictation, so it can't mean edit
                 // At rest only PTT can change the state. Avoid querying unrelated keys
                 // on every poll, especially the three separate Shift states.
                 let input = Input {
                     ptt,
-                    shift: ptt && shift_down(),
-                    esc: matches!(m.phase, Phase::Latched { .. }) && down(VK_ESCAPE),
+                    shift: ptt && !shift_key && shift_down(),
+                    esc: m.recording() && down(VK_ESCAPE),
                     ctrl: ptt && !ctrl_key && ctrl_down(),
                 };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.step(input, Instant::now()))) {
@@ -208,7 +215,7 @@ pub fn spawn(ptt_vks: Arc<Mutex<Vec<u16>>>, max: Duration, tx: Sender<HotkeyEven
                         if m.recording() {
                             let _ = tx.send(HotkeyEvent::Cancel);
                         }
-                        m = Machine::new(max);
+                        m = Machine::new(limit());
                     }
                 }
                 sleep(if m.recording() { POLL_RECORDING } else { POLL });
@@ -264,6 +271,23 @@ mod tests {
     #[test]
     fn no_keys_set_is_never_down() {
         assert!(!all_down(&[], |_| true));
+    }
+
+    #[test]
+    fn escape_cancels_a_hold_without_restarting_or_latching() {
+        assert_eq!(run(&[(0,true,false,false),(180,true,false,false),(230,true,false,true),
+            (320,true,false,false),(400,false,false,false),(450,true,false,false)]), [Down,Press,Cancel,Down]);
+    }
+
+    #[test]
+    fn modifiers_after_recording_begins_do_not_change_the_action() {
+        let mut m = Machine::new(MAX);
+        let t = Instant::now();
+        let mut events = Vec::new();
+        for (ms, held, mods) in [(0,true,false),(160,true,false),(300,true,true),(450,false,false)] {
+            events.extend(m.step(Input { ptt: held, shift: mods, ctrl: mods, esc: false }, t + Duration::from_millis(ms)));
+        }
+        assert_eq!(events, [Down, Press, Release]);
     }
 
     #[test]
@@ -347,10 +371,10 @@ mod tests {
     }
 
     #[test]
-    fn esc_does_nothing_outside_hands_free() {
+    fn escape_before_first_press_poll_aborts_capture() {
         assert_eq!(
             run(&[(0, true, false, false), (200, true, false, true), (400, false, false, false)]),
-            vec![Down, Press, Release]
+            vec![Down, Cancel]
         );
     }
 

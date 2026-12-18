@@ -14,7 +14,8 @@ Offline push-to-talk dictation for Windows and macOS. Hold a key, speak, let go 
 - **Custom dictionary** — teach it names and jargon, with phonetic matching for near-misses.
 - **Fix last** — hold Shift with the key to edit the last dictation; Murmur learns your corrections into the dictionary.
 - **Snippets** — say a trigger phrase and a saved block of text is pasted instead.
-- **History** — the last 25 dictations, from the tray or menu bar.
+- **History** — search, expand, copy or delete the last 25 dictations, including the original recognition text.
+- **Settings** — choose and test a microphone, adjust cleanup, and change recording limits from the menu.
 - **Quiet while you talk** — mutes your speakers while the key is held.
 - **Fast, local model** — NVIDIA Parakeet TDT 0.6B v2 (int8) via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), CPU only.
 
@@ -62,7 +63,7 @@ Murmur lives in the menu bar, with a small pill above the Dock. To start it when
 
 Murmur checks for a new version a minute after it starts and then every hour, and **About Murmur** checks when you open it unless an update is already underway. When there is one, Murmur shows a notification and adds **Update to vX.Y.Z…** to its menu. Click either: Murmur downloads the new version, checks it against the release's published checksum, installs it and restarts. If the Dictionary & Snippets window is open, Murmur asks you to close it first, then choose **Update** again.
 
-You can dictate while an update downloads. The progress indicator stays beside the pill, and the menu shows the percentage. If the download finishes while you’re speaking, Murmur waits for the dictation to finish before restarting.
+If the installer transfer stalls, Murmur reconnects once and resumes where the server supports it. You can dictate while an update downloads. The progress indicator stays beside the pill, and the menu shows the percentage. If the download finishes while you’re speaking, Murmur waits for the dictation to finish before restarting.
 
 **Windows:** this updates the copy the installer put in place, and keeps your start-with-Windows choice. Zip users see **Get vX.Y.Z…** instead, which opens [Releases](../../releases): quit Murmur (tray icon → Quit), unzip the new zip over the old folder, replacing the files, and start `murmur.exe`.
 
@@ -76,9 +77,9 @@ Your settings, dictionary, snippets and the model are kept (`%APPDATA%\Murmur` a
 
 The default key is **Right Ctrl** on Windows and **Right Option** on a Mac.
 
-- **Dictate:** hold the key, speak, release. The text appears at the cursor.
-- **Hands-free:** double-tap the key. Tap once more to paste, or press Esc to discard.
-- **Fix the last dictation:** hold **Shift** and press the key.
+- **Dictate:** hold the key, speak, release. The text appears at the cursor. Press Esc before releasing to discard the recording. On macOS, Esc detection may need Input Monitoring permission.
+- **Hands-free:** double-tap the key. Tap once more to paste, or press Esc to discard. The timer warns you 15 seconds before automatic paste.
+- **Fix the last dictation:** hold **Shift** and press the key. Press modifiers at the start of the chord. After 150 ms, Shift and Control no longer change the action.
 - **Edit by voice (Mac):** select some text, hold **Control** with the key and say what to do: "make this more professional", "shorter", "turn this into bullet points". The selection is rewritten by a local AI model and replaced. Needs [Ollama](https://ollama.com) with `ollama pull gemma3:4b` (the model named by `rewrite_model`); nothing leaves your computer, and Cmd+Z undoes it. Not available when your push-to-talk key is a Control key.
 
 Murmur lives in the system tray on Windows (teal microphone; grey when paused) and in the menu bar on a Mac. Right-click the tray icon, click the menu bar icon, or right-click the pill for:
@@ -87,7 +88,10 @@ Murmur lives in the system tray on Windows (teal microphone; grey when paused) a
 |---|---|
 | Pause / Resume | Stop listening for the hotkey |
 | Fix last dictation (Shift + push-to-talk key) | Edit the last dictation |
-| History… | Browse recent dictations |
+| Paste last dictation | Insert the latest formatted entry at the current cursor |
+| History… | Search the selected version, switch between Original and Formatted, expand rows, click text to copy it, or delete entries |
+| Settings… | Adjust dictation, microphone, caption and timing preferences |
+| Live captions / Mute while recording | Toggle either option immediately |
 | Dictionary… | Add, edit, delete and test dictionary terms |
 | Snippets… | Add, edit, delete and test snippets |
 | Push-to-talk key: (your key)… | Pick another key or chord by pressing it |
@@ -98,7 +102,17 @@ Murmur lives in the system tray on Windows (teal microphone; grey when paused) a
 | About Murmur | Version, update check, what Murmur has learned, and licences |
 | Quit | Exit Murmur |
 
+## Recovering text and making corrections
+
+If you switch applications after releasing the key, Murmur checks the foreground destination before pasting. It checks the window on Windows and the application on macOS. Switching fields or tabs within the same app can still redirect a paste. Choose **Paste last dictation** in the intended field to recover a result.
+
+**Fix Last** and the spoken command **Scratch that** only attempt Undo on a recent paste when the previous text is still immediately before the cursor and the app reports no selection. Some editors do not expose this information. In that case Fix Last copies the correction and Scratch That skips Undo. Check the destination before using either command, as identical text can occur more than once.
+
+History stays in memory for this session. Original shows what the recognizer heard, including words removed by cleanup or a voice editing instruction. Formatted shows the final result. Clearing History does not delete separately enabled corpus or debug logs.
+
 ## Configuration
+
+Open **Settings** from the Murmur menu. Dictation pauses while the window is open. In **Audio**, choose **System default** or a specific microphone and click **Test microphone** to see the level. No test audio is saved. If a chosen mic is disconnected, reconnect it or select another device. **Save changes** applies the settings immediately.
 
 Settings live in `config.toml` in the config folder (`%APPDATA%\Murmur` on Windows, `~/Library/Application Support/Murmur` on a Mac), created with defaults on first run. Restart Murmur after editing it.
 
@@ -122,6 +136,7 @@ Settings live in `config.toml` in the config folder (`%APPDATA%\Murmur` on Windo
 | `keep_corpus` | `false` | Keep every dictation's heard and pasted text, plus your Shift-key fixes, in `corpus.jsonl` beside `config.toml`, to measure accuracy on your own speech (`cargo test --release --test corpus_replay -- --ignored --nocapture` replays it). The text stays on your computer; delete the file to clear it |
 | `email_apps` | Outlook and Thunderbird on Windows; Mail, Outlook and Thunderbird on a Mac | Programs treated as email: exe names on Windows, bundle ids on a Mac (`com.apple.mail`). One list serves both; each system ignores the other's |
 | `email_titles` | `["Gmail", "Outlook", "Proton Mail", "Yahoo Mail"]` | Window-title text treated as email, in browsers only |
+| `microphone` | `""` | System default, or the device ID saved by Settings → Audio |
 | `mic_always_on` | `true` | Keep the mic open between dictations so the first word isn't clipped; closes after `idle_unload_minutes` |
 | `mute_output` | `true` | Mute the speakers while the key is held |
 | `hands_free_max_minutes` | `5` | Hands-free recordings stop and paste after this long |
@@ -184,9 +199,9 @@ Your Name"""
 
 **Nothing happens when I hold the key.** Check the tray or menu bar icon: grey means Murmur is paused, so choose **Resume**. If another app already uses the key, pick a different one with **Push-to-talk key…** in the menu. On a Mac, modifier keys (Option, Command, Control) work as they are, but an F-key or Caps Lock also needs Murmur allowed under **System Settings → Privacy & Security → Input Monitoring**.
 
-**"Can't open the microphone".** Murmur records from your system's default input. On Windows, check **Settings → Privacy & security → Microphone** and make sure **Let desktop apps access your microphone** is on. On a Mac, allow Murmur under **System Settings → Privacy & Security → Microphone**. If you switch microphones (plugging in earbuds, say), Murmur picks up the new default by itself.
+**"Can't open the microphone".** Open **Settings → Audio** in Murmur, refresh the device list and test the selected microphone. On Windows, check **Settings → Privacy & security → Microphone** and make sure **Let desktop apps access your microphone** is on. On a Mac, allow Murmur under **System Settings → Privacy & Security → Microphone**. Choose **System default** to follow device changes automatically.
 
-**"Didn't catch that".** Murmur heard no words. Make sure the right microphone is set as the default input (Windows: **Settings → System → Sound**; Mac: **System Settings → Sound → Input**) and that it isn't muted. Speak right after pressing the key, and keep holding it until you've finished.
+**"Didn't catch that".** Murmur heard no words. Check the selected input and its signal level in **Settings → Audio** and make sure the microphone isn’t muted. Speak right after pressing the key, and keep holding it until you've finished.
 
 **The text doesn't appear.** Murmur pastes by putting the text on the clipboard and pressing Ctrl+V (Cmd+V on a Mac) for you, then putting your clipboard back.
 - On a Mac, pasting needs the **Accessibility** permission. Without it the text is left on the clipboard, so paste it yourself. After updating from 0.5.0 or earlier, remove Murmur from the Accessibility list and allow it again (see [Updating](#updating)).

@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "murmur"
-version = "0.5.46"
+version = "0.5.47"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -1968,6 +1968,7 @@ dependencies = [
  "similar",
  "simplelog",
  "toml",
+ "toml_edit",
  "tray-icon",
  "ureq 3.6.0",
  "windows 0.101.0",
@@ -3493,6 +3494,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

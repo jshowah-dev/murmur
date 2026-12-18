@@ -321,11 +321,17 @@ impl Dictionary {
 
     /// Word-level diff of before/after; phonetically similar replace-hunks (<=3 words a side) become terms.
     pub fn learn(&mut self, before: &str, after: &str) -> Vec<Term> {
+        self.learn_checked(before, after).0
+    }
+
+    /// A correction can still be pasted when its spoken form belongs to a different term.
+    pub fn learn_checked(&mut self, before: &str, after: &str) -> (Vec<Term>, Vec<String>) {
+        let mut conflicts = Vec::new();
         let diff = TextDiff::from_words(before, after);
         let mut learned = Vec::new();
         let mut old: Vec<String> = Vec::new();
         let mut new: Vec<String> = Vec::new();
-        let flush = |old: &mut Vec<String>, new: &mut Vec<String>, this: &mut Self, learned: &mut Vec<Term>| {
+        let mut flush = |old: &mut Vec<String>, new: &mut Vec<String>, this: &mut Self, learned: &mut Vec<Term>| {
             if !old.is_empty() && !new.is_empty() && old.len() <= 3 && new.len() <= 3 {
                 let o = old.join(" ");
                 let n = new.join(" ");
@@ -359,8 +365,11 @@ impl Dictionary {
                 // rewrite it everywhere ("all" -> "Call" after a clipped first word).
                 else if !o_core.is_empty() && !n_core.is_empty() && !phonetic::is_common(o_core) && !o_core.eq_ignore_ascii_case(n_core) && !crate::homophones::paired(o_core, n_core) && phonetic::similar(o_core, n_core) {
                     let spoken = o_core.to_ascii_lowercase();
-                    if let Some(t) = this.terms.iter_mut().find(|t| t.written == n_core) {
-                        if !t.spoken.contains(&spoken) {
+                    if let Some(owner) = this.terms.iter().find(|t| !t.written.eq_ignore_ascii_case(n_core)
+                        && (t.written.eq_ignore_ascii_case(&spoken) || t.spoken.iter().any(|s| s.eq_ignore_ascii_case(&spoken)))) {
+                        conflicts.push(format!("“{spoken}” already matches “{}”. This edit won’t change that mapping.", owner.written));
+                    } else if let Some(t) = this.terms.iter_mut().find(|t| t.written.eq_ignore_ascii_case(n_core)) {
+                        if !t.spoken.iter().any(|s| s.eq_ignore_ascii_case(&spoken)) {
                             t.spoken.push(spoken);
                         }
                         learned.push(t.clone());
@@ -383,7 +392,7 @@ impl Dictionary {
             }
         }
         flush(&mut old, &mut new, self, &mut learned);
-        learned
+        (learned, conflicts)
     }
 }
 
@@ -592,6 +601,15 @@ mod tests {
     #[test]
     fn punctuation_preserved() {
         assert_eq!(dict().apply("Hob."), "HAWB.");
+    }
+
+    #[test]
+    fn conflicting_correction_keeps_the_existing_mapping() {
+        let mut d = Dictionary::from_terms(vec![Term { written: "Other".into(), spoken: vec!["delgato".into()], phonetic: false }]);
+        let (learned, warnings) = d.learn_checked("delgato", "Delgado");
+        assert!(learned.is_empty());
+        assert!(warnings[0].contains("Other"));
+        assert_eq!(d.apply("delgato"), "Other");
     }
 
     #[test]

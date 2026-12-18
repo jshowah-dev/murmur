@@ -21,7 +21,12 @@ pub fn key(word: &str) -> String {
 }
 
 pub fn is_common(word: &str) -> bool {
-    common().contains(word.to_ascii_lowercase().as_str())
+    // Cleanup already normalizes most tokens before looking them up.
+    if word.bytes().any(|b| b.is_ascii_uppercase()) {
+        common().contains(word.to_ascii_lowercase().as_str())
+    } else {
+        common().contains(word)
+    }
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {

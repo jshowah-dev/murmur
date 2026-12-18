@@ -111,17 +111,18 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-fn chord(vk: VIRTUAL_KEY) {
+fn chord(vk: VIRTUAL_KEY) -> Result<()> {
     let inputs = [key(VK_CONTROL, false), key(vk, false), key(vk, true), key(VK_CONTROL, true)];
     unsafe {
         let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         if sent as usize != inputs.len() {
-            log::warn!("SendInput sent {sent} of {} inputs", inputs.len());
+            anyhow::bail!("SendInput sent {sent} of {} inputs", inputs.len());
         }
     }
+    Ok(())
 }
 
-fn type_unicode(text: &str) {
+fn type_unicode(text: &str, target: isize) -> Result<()> {
     let mut inputs = Vec::with_capacity(text.len() * 2);
     for u in text.encode_utf16() {
         for up in [false, true] {
@@ -140,13 +141,15 @@ fn type_unicode(text: &str) {
         }
     }
     for chunk in inputs.chunks(64) {
+        super::check_target(target)?;
         unsafe {
             let sent = SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
             if sent as usize != chunk.len() {
-                log::warn!("SendInput sent {sent} of {} inputs", chunk.len());
+                anyhow::bail!("SendInput sent {sent} of {} inputs", chunk.len());
             }
         }
     }
+    Ok(())
 }
 
 fn record(hwnd: isize, method: InjectMethod) -> InjectRecord {
@@ -185,20 +188,27 @@ static CLIPBOARD: Restorer<SystemClipboard> = Restorer::new(SystemClipboard, RES
 
 /// Save the clipboard, set our text, Ctrl+V, restore a little later. Types the text in when the
 /// clipboard can't be opened, read or written.
-pub fn paste(text: &str) -> Result<InjectRecord> {
+pub fn paste(text: &str, target: isize) -> Result<InjectRecord> {
+    super::check_target(target)?;
     let swapped = match CLIPBOARD.put(text) {
         Ok(s) => s,
         Err(e) => {
             log::warn!("{e}; falling back to unicode typing");
             let hwnd = foreground_hwnd();
-            type_unicode(text);
+            super::check_target(target)?;
+            type_unicode(text, target)?;
             return Ok(record(hwnd, InjectMethod::Typed));
         }
     };
     sleep(Duration::from_millis(30));
     let hwnd = foreground_hwnd();
-    chord(VK_V);
+    if let Err(e) = super::check_target(target) {
+        CLIPBOARD.restore_later(swapped);
+        return Err(e);
+    }
+    let result = chord(VK_V);
     CLIPBOARD.restore_later(swapped);
+    result?;
     Ok(record(hwnd, InjectMethod::Paste))
 }
 
@@ -208,13 +218,16 @@ pub fn finish() {
 }
 
 /// Undo the last edit in the foreground app.
-pub fn undo() {
-    chord(VK_Z);
+pub fn undo() -> Result<()> {
+    chord(VK_Z)
 }
 
 /// Undo the previous paste in the target app, then paste `text`.
-pub fn undo_then_paste(text: &str) -> Result<InjectRecord> {
-    undo();
+pub fn undo_then_paste(text: &str, target: isize) -> Result<InjectRecord> {
+    super::check_target(target)?;
+    undo()?;
     sleep(Duration::from_millis(100));
-    paste(text)
+    super::check_target(target)?;
+    let pasted = crate::cleanup::spaced_after(crate::caret::char_before(), text);
+    paste(&pasted, target)
 }

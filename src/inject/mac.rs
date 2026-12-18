@@ -89,7 +89,8 @@ static CLIPBOARD: Restorer<Pasteboard> = Restorer::new(Pasteboard, RESTORE_AFTER
 
 /// Save the clipboard, set our text, Cmd+V, restore a little later. Without the Accessibility
 /// permission macOS drops the Cmd+V, so the text is left on the clipboard for you to paste.
-pub fn paste(text: &str) -> Result<InjectRecord> {
+pub fn paste(text: &str, target: isize) -> Result<InjectRecord> {
+    super::check_target(target)?;
     let swapped = CLIPBOARD.put(text)?;
     if !crate::platform::accessibility_trusted(false) {
         return Err(anyhow!("Accessibility isn't allowed for Murmur, so the text was left on the clipboard"));
@@ -97,6 +98,10 @@ pub fn paste(text: &str) -> Result<InjectRecord> {
     // the pasteboard write above is synchronous; this is only a margin
     sleep(Duration::from_millis(5));
     let pid = foreground_hwnd();
+    if let Err(e) = super::check_target(target) {
+        CLIPBOARD.restore_later(swapped);
+        return Err(e);
+    }
     command(KEY_V);
     CLIPBOARD.restore_later(swapped);
     Ok(record(pid))
@@ -108,15 +113,20 @@ pub fn finish() {
 }
 
 /// Undo the last edit in the foreground app.
-pub fn undo() {
+pub fn undo() -> Result<()> {
+    anyhow::ensure!(crate::platform::accessibility_trusted(false), "Accessibility unavailable");
     command(KEY_Z);
+    Ok(())
 }
 
 /// Undo the previous paste in the target app, then paste `text`.
-pub fn undo_then_paste(text: &str) -> Result<InjectRecord> {
-    undo();
+pub fn undo_then_paste(text: &str, target: isize) -> Result<InjectRecord> {
+    super::check_target(target)?;
+    undo()?;
     sleep(Duration::from_millis(100));
-    paste(text)
+    super::check_target(target)?;
+    let pasted = crate::cleanup::spaced_after(crate::caret::char_before(), text);
+    paste(&pasted, target)
 }
 
 #[cfg(test)]

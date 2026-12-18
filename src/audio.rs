@@ -30,15 +30,35 @@ pub fn needs_reopen(kind: cpal::ErrorKind) -> bool {
     matches!(kind, cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable)
 }
 
+pub fn inputs() -> Vec<(String, String)> {
+    let host = cpal::default_host();
+    let mut inputs = vec![(String::new(), "System default".into())];
+    if let Ok(devices) = host.input_devices() {
+        for device in devices {
+            if let (Ok(id), Ok(description)) = (device.id(), device.description()) {
+                inputs.push((id.to_string(), description.name().to_string()));
+            }
+        }
+    }
+    inputs
+}
+
 impl Capture {
     /// Opens the default input device and streams 16 kHz mono f32 chunks to `tx` until dropped.
     /// `lost` is signalled when the stream dies (the device went away or the default changed);
     /// the owner then drops this capture and starts another.
     pub fn start(tx: Sender<Vec<f32>>, lost: Sender<()>) -> Result<Capture> {
+        Self::start_on(tx, lost, "")
+    }
+
+    pub fn start_on(tx: Sender<Vec<f32>>, lost: Sender<()>, preferred: &str) -> Result<Capture> {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| anyhow!("no default input device"))?;
+        let device = if preferred.is_empty() {
+            host.default_input_device().ok_or_else(|| anyhow!("no default input device"))?
+        } else {
+            let id = preferred.parse::<cpal::DeviceId>().map_err(|_| anyhow!("invalid microphone ID"))?;
+            host.device_by_id(&id).ok_or_else(|| anyhow!("selected microphone is disconnected"))?
+        };
         let supported = device.default_input_config().context("default input config")?;
         #[allow(unused_mut)]
         let mut config = supported.config();
@@ -93,7 +113,7 @@ impl Capture {
                             Some(r) => r.resample(&mono, false),
                             None => std::mem::take(&mut mono),
                         };
-                        let _ = tx.send(out);
+                        let _ = tx.try_send(out);
                     },
                     err_fn,
                     None,

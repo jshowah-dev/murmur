@@ -291,23 +291,28 @@ pub fn download_dir() -> PathBuf {
 /// Downloads the setup exe into `dir`, checked against the release's `.sha256` file, calling
 /// `progress` with the bytes so far.
 pub fn download(r: &Release, dir: &Path, progress: &mut dyn FnMut(u64)) -> Result<PathBuf, FetchError> {
+    download_with_retry_notice(r, dir, progress, &mut || {})
+}
+
+pub fn download_with_retry_notice(r: &Release, dir: &Path, progress: &mut dyn FnMut(u64), retry: &mut dyn FnMut()) -> Result<PathBuf, FetchError> {
     let text = get_text(&r.sha_url).map_err(|e| match e {
         ureq::Error::StatusCode(n) => FetchError::Http(n),
         e => FetchError::Interrupted(e.to_string()),
     })?;
     let sha256 = parse_sha256_file(&text).ok_or(FetchError::ChecksumMismatch)?;
     let asset = Asset { url: r.setup_url.clone(), file: installer_name(&r.tag), sha256, size: r.setup_size };
-    download_installer(&asset, dir, progress)
+    download_installer(&asset, dir, progress, retry)
 }
 
 // A slow GitHub connection can trickle bytes for two minutes. Give each range
 // ten seconds on the first connection, then resume once on a fresh connection
 // with the normal allowance for slow links. Keep model downloads unchanged.
-pub(crate) fn download_installer(asset: &Asset, dir: &Path, progress: &mut dyn FnMut(u64)) -> Result<PathBuf, FetchError> {
+pub(crate) fn download_installer(asset: &Asset, dir: &Path, progress: &mut dyn FnMut(u64), retry: &mut dyn FnMut()) -> Result<PathBuf, FetchError> {
     let cancel = AtomicBool::new(false);
     let first = Fetcher::new(8 * 1024 * 1024, Duration::from_secs(10));
     match first.download(asset, dir, progress, &cancel) {
         Err(FetchError::Interrupted(reason)) => {
+            retry();
             log::warn!("installer download interrupted ({reason}), reconnecting once");
             Fetcher::standard().download(asset, dir, progress, &cancel)
         }

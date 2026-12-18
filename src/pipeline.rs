@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 pub enum PipelineCmd {
     Start,
     /// Carries the moment the hotkey was released, for the release-to-text timing.
-    Stop(Instant),
+    Stop(Instant, isize),
+    Configure(Box<Config>, Option<Sender<PreviewCmd>>),
     /// Like Stop, but the words are an instruction for the selected text, which they rewrite.
-    Edit(Instant),
+    Edit(Instant, isize),
     Abort,
     Audio(Vec<f32>),
     Shutdown,
@@ -31,10 +32,10 @@ pub enum PipelineMsg {
     Done(Entry),
     /// "Scratch that": nothing was pasted. `undo` when it was said on its own, so the
     /// dictation before it should come back out.
-    Scratch { undo: bool },
+    Scratch { undo: bool, target: isize },
     /// "Scratch that. <new text>": cleaned but not pasted. The app takes the last dictation back
     /// out, if it can, and pastes this in its place.
-    Replace(Entry),
+    Replace(Entry, isize),
     /// Said above the pill: the dictation couldn't go ahead.
     Error(String),
     /// A settings file changed and is broken; the previous version stays in use.
@@ -140,7 +141,7 @@ impl State {
         }
     }
 
-    fn stop(&mut self, released: Instant, edit: bool) {
+    fn stop(&mut self, released: Instant, edit: bool, target: isize) {
         if !self.recording {
             return;
         }
@@ -185,13 +186,13 @@ impl State {
         }
         log::debug!("raw: {raw}");
         if edit {
-            self.edit(raw);
+            self.edit(raw, target);
             return;
         }
         if cleanup::scratches_itself(&raw, &self.cfg) {
             let undo = cleanup::is_scratch(&raw, &self.cfg);
             log::info!("scratch that (undo {undo})");
-            let _ = self.tx.send(PipelineMsg::Scratch { undo });
+            let _ = self.tx.send(PipelineMsg::Scratch { undo, target });
             return;
         }
         if let Some(p) = self.snippets.refresh() {
@@ -219,12 +220,12 @@ impl State {
         }
         if cleanup::opens_with_scratch(&raw, &self.cfg) {
             log::info!("scratch that, then {} chars", cleaned.chars().count());
-            let _ = self.tx.send(PipelineMsg::Replace(Entry { raw, cleaned, inject: None, at: Instant::now() }));
+            let _ = self.tx.send(PipelineMsg::Replace(Entry { raw, cleaned, inject: None, at: Instant::now() }, target));
             return;
         }
         // paste falls back to typing the text in, so an error here is only logged
         let pasted = cleanup::spaced_after(before, &cleaned);
-        let inject = inject::paste(&pasted).map_err(|e| log::error!("paste: {e:#}")).ok();
+        let inject = inject::paste(&pasted, target).map_err(|e| log::error!("paste: {e:#}")).ok();
         let ms = |a: Instant, b: Instant| b.duration_since(a).as_millis();
         log::info!(
             "dictated {} chars, release_to_text_ms={} (queue {}, decode {} on {tail_secs:.1}s tail, clean {}, paste {}, voice ended {quiet_ms} ms before release)",
@@ -239,7 +240,11 @@ impl State {
     }
 
     /// Rewrites the selected text by the spoken instruction and pastes the result over it.
-    fn edit(&mut self, instruction: String) {
+    fn edit(&mut self, instruction: String, target: isize) {
+        if inject::check_target(target).is_err() {
+            let _ = self.tx.send(PipelineMsg::Error("Focus changed. Selection left alone.".into()));
+            return;
+        }
         let Some(selected) = crate::caret::selected_text().filter(|s| !s.trim().is_empty()) else {
             let _ = self.tx.send(PipelineMsg::Error(notice::EDIT_NO_SELECTION.into()));
             return;
@@ -250,7 +255,9 @@ impl State {
         log::info!("edit: {} chars selected, {} in {} ms", selected.chars().count(), if result.is_ok() { "rewritten" } else { "failed" }, t0.elapsed().as_millis());
         match result {
             Ok(text) => {
-                let inject = inject::paste(&text).map_err(|e| log::error!("paste: {e:#}")).ok();
+                let inject = if crate::caret::selected_text().as_deref() == Some(selected.as_str()) {
+                    inject::paste(&text, target).map_err(|e| log::error!("paste: {e:#}")).ok()
+                } else { None };
                 let _ = self.tx.send(PipelineMsg::Done(Entry { raw: instruction, cleaned: text, inject, at: Instant::now() }));
             }
             Err(e) => {
@@ -320,8 +327,12 @@ fn run(st: &mut State, rx: &Receiver<PipelineCmd>) {
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(PipelineCmd::Start) => st.start(),
             Ok(PipelineCmd::Audio(c)) => st.audio(c),
-            Ok(PipelineCmd::Stop(at)) => st.stop(at, false),
-            Ok(PipelineCmd::Edit(at)) => st.stop(at, true),
+            Ok(PipelineCmd::Stop(at, target)) => st.stop(at, false, target),
+            Ok(PipelineCmd::Edit(at, target)) => st.stop(at, true, target),
+            Ok(PipelineCmd::Configure(cfg, preview)) => {
+                st.cfg = *cfg;
+                st.preview = preview;
+            },
             Ok(PipelineCmd::Abort) => st.abort(),
             Ok(PipelineCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => st.maybe_unload(),

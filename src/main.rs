@@ -25,6 +25,7 @@ mod mote;
 mod overlay;
 mod pipeline;
 mod platform;
+mod settings;
 mod setup_ui;
 mod snippets_panel;
 mod tray;
