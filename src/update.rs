@@ -32,42 +32,19 @@ pub struct Release {
     pub sha_url: String,
 }
 
-/// The value of the first `"key":` at or after byte `from`: its start and its text (strings lose
-/// their quotes). Good enough for GitHub's release JSON, whose values here hold no escaped quotes.
-fn value_after(json: &str, key: &str, from: usize) -> Option<(usize, String)> {
-    let pat = format!("\"{key}\"");
-    let at = from + json.get(from..)?.find(&pat)? + pat.len();
-    let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
-    let start = json.len() - rest.len();
-    let value = match rest.strip_prefix('"') {
-        Some(s) => s[..s.find('"')?].to_string(),
-        None => rest[..rest.find([',', '}', ']']).unwrap_or(rest.len())].trim_end().to_string(),
-    };
-    Some((start, value))
+/// GitHub release tag without its leading "v".
+pub fn latest_tag(json: &str) -> Option<String> {
+    let release: serde_json::Value = serde_json::from_str(json).ok()?;
+    release_tag(&release)
 }
 
-/// `tag_name` from a GitHub release as JSON, without its leading "v".
-pub fn latest_tag(json: &str) -> Option<String> {
-    Some(value_after(json, "tag_name", 0)?.1.trim_start_matches('v').to_string())
+fn release_tag(release: &serde_json::Value) -> Option<String> {
+    Some(release.get("tag_name")?.as_str()?.trim_start_matches('v').to_string())
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
     let parts = |v: &str| v.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     parts(latest) > parts(current)
-}
-
-/// The size and download URL of the asset called `name`.
-fn asset(json: &str, name: &str) -> Option<(u64, String)> {
-    let mut from = 0;
-    while let Some((at, value)) = value_after(json, "name", from) {
-        if value == name {
-            let (_, size) = value_after(json, "size", at)?;
-            let (_, url) = value_after(json, "browser_download_url", at)?;
-            return Some((size.parse().ok()?, url));
-        }
-        from = at;
-    }
-    None
 }
 
 /// This platform's installer in release `tag`, as `release.yml` names it.
@@ -96,10 +73,15 @@ pub fn parse_release(json: &str) -> Option<Release> {
 }
 
 fn parse_release_as(json: &str, installer: impl Fn(&str) -> String) -> Option<Release> {
-    let tag = latest_tag(json)?;
+    let release: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tag = release_tag(&release)?;
+    let assets = release.get("assets")?.as_array()?;
+    let asset = |name: &str| assets.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(name));
     let setup = installer(&tag);
-    let (setup_size, setup_url) = asset(json, &setup)?;
-    let (_, sha_url) = asset(json, &format!("{setup}.sha256"))?;
+    let file = asset(&setup)?;
+    let setup_size = file.get("size")?.as_u64()?;
+    let setup_url = file.get("browser_download_url")?.as_str()?.to_owned();
+    let sha_url = asset(&format!("{setup}.sha256"))?.get("browser_download_url")?.as_str()?.to_owned();
     Some(Release { tag, setup_url, setup_size, sha_url })
 }
 
@@ -430,6 +412,17 @@ mod tests {
             {"name": "murmur-v1.2.3-setup.exe.sha256", "size": 90, "browser_download_url": "https://x/setup.exe.sha256"}]}"#;
         let r = parse_release_as(json, windows_installer).unwrap();
         assert_eq!((r.tag.as_str(), r.setup_size, r.setup_url.as_str(), r.sha_url.as_str()), ("1.2.3", 42, "https://x/setup.exe", "https://x/setup.exe.sha256"));
+    }
+
+    #[test]
+    fn installer_fields_must_belong_to_the_same_asset_in_any_order() {
+        let json = r#"{"tag_name":"v1.2.3","assets":[
+            {"browser_download_url":"installer","size":42,"name":"murmur-v1.2.3-setup.exe"},
+            {"name":"murmur-v1.2.3-setup.exe.sha256","size":90,"browser_download_url":"checksum"}]}"#;
+        let r = parse_release_as(json, windows_installer).unwrap();
+        assert_eq!((r.setup_size, r.setup_url.as_str()), (42, "installer"));
+        let missing = json.replace("\"browser_download_url\":\"installer\",", "");
+        assert_eq!(parse_release_as(&missing, windows_installer), None);
     }
 
     #[test]

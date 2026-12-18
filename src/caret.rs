@@ -86,10 +86,7 @@ const FIELD_TEXT_MAX: usize = 20_000;
 /// The text of the focused field, if the app says: a native field's value, or a web view's text.
 #[cfg(target_os = "macos")]
 pub fn field_text() -> Option<String> {
-    ax::field_text().map(|t| {
-        let n = t.chars().count();
-        if n > FIELD_TEXT_MAX { t.chars().skip(n - FIELD_TEXT_MAX).collect() } else { t }
-    })
+    ax::field_text()
 }
 
 /// The usable part of the screen the anchor is on, or the nearest one.
@@ -309,18 +306,63 @@ mod ax {
         parameterized(&focused, "AXStringForTextMarkerRange", &range).and_then(|s| string(&s))
     }
 
+    // An AX value can be the entire document. Each Unicode scalar occupies at
+    // most two UTF-16 units, so only convert that much of the suffix to UTF-8.
+    fn field_suffix(value: &CFString) -> Option<String> {
+        let len = value.length();
+        if len <= super::FIELD_TEXT_MAX as isize {
+            return Some(value.to_string());
+        }
+        let mut start = (len - 2 * super::FIELD_TEXT_MAX as isize).max(0);
+        let mut text = if start == 0 {
+            value.to_string()
+        } else {
+            // SAFETY: start is inside the string. Back up if it splits a surrogate
+            // pair, and use the default allocator for the in-bounds substring.
+            unsafe {
+                if (0xdc00..=0xdfff).contains(&value.character_at_index(start)) {
+                    start -= 1;
+                }
+                let range = objc2_core_foundation::CFRange { location: start, length: len - start };
+                CFString::with_substring(None, Some(value), range)?.to_string()
+            }
+        };
+        if let Some((i, _)) = text.char_indices().rev().nth(super::FIELD_TEXT_MAX - 1) {
+            text.drain(..i);
+        }
+        Some(text)
+    }
+
+    fn field_string(s: &Owned) -> Option<String> {
+        // SAFETY: check the AX object's type while its owning reference is alive.
+        unsafe {
+            if CFGetTypeID(s.0) != CFStringGetTypeID() {
+                return None;
+            }
+            field_suffix(&*(s.0 as *const CFString))
+        }
+    }
+
+    #[test]
+    fn field_suffix_preserves_the_last_characters_across_surrogate_pairs() {
+        for text in ["short 🦀".into(), "🦀".repeat(25_000), format!("prefix🦀{}", "a".repeat(39_999)), "é日🦀".repeat(20_000)] {
+            let expected = text.chars().skip(text.chars().count().saturating_sub(super::FIELD_TEXT_MAX)).collect::<String>();
+            assert_eq!(field_suffix(&name(&text)).unwrap(), expected);
+        }
+    }
+
     pub(super) fn field_text() -> Option<String> {
         let system = Owned(unsafe { AXUIElementCreateSystemWide() });
         unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
         let focused = attribute(&system, "AXFocusedUIElement")?;
-        if let Some(v) = attribute(&focused, "AXValue").and_then(|v| string(&v)).filter(|v| !v.trim().is_empty()) {
+        if let Some(v) = attribute(&focused, "AXValue").and_then(|v| field_string(&v)).filter(|v| !v.trim().is_empty()) {
             return Some(v);
         }
         // web views: everything between the first and last text markers
         let start = attribute(&focused, "AXStartTextMarker")?;
         let end = attribute(&focused, "AXEndTextMarker")?;
         let range = marker_range(&focused, &start, &end)?;
-        parameterized(&focused, "AXStringForTextMarkerRange", &range).and_then(|s| string(&s))
+        parameterized(&focused, "AXStringForTextMarkerRange", &range).and_then(|s| field_string(&s))
     }
 
     pub(super) fn find(pid: isize) -> Option<Anchor> {

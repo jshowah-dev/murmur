@@ -267,7 +267,8 @@ pub fn main() -> Result<()> {
         }
     }
     let model_dir = cfg.model_dir_path();
-    let mut model_missing = !model_fetch::is_installed(&model_dir);
+    let models_ready = || model_fetch::is_installed(&model_dir) && model_fetch::nonempty_file(&cfg.vad_model_path());
+    let mut model_missing = !models_ready();
     let default_dir = cfg.model_dir == Config::default().model_dir;
     let welcomed = setup_ui::welcome_marker().exists();
     let plan = setup_ui::plan(model_missing, default_dir, welcomed);
@@ -278,7 +279,7 @@ pub fn main() -> Result<()> {
         match setup_ui::run(models, plan, ask_access) {
             // re-checked: the unpacked folder must be the one model_dir names
             setup_ui::SetupOutcome::Installed { from } => {
-                model_missing = !model_fetch::is_installed(&model_dir);
+                model_missing = !models_ready();
                 card_at = from;
             }
             setup_ui::SetupOutcome::Quit => {

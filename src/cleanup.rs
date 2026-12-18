@@ -1085,6 +1085,17 @@ fn one_wants_digit(tokens: &[&str], out: &[String], i: usize, run_len: usize, tr
     false
 }
 
+fn decimal_digit(token: &str) -> Option<char> {
+    let word = token.trim_end_matches(|c: char| !c.is_alphanumeric());
+    if word.len() == 1 {
+        return word.chars().next().filter(char::is_ascii_digit);
+    }
+    if word.eq_ignore_ascii_case("zero") {
+        return Some('0');
+    }
+    ONES[..9].iter().position(|w| word.eq_ignore_ascii_case(w)).map(|i| char::from(b'1' + i as u8))
+}
+
 /// Numbers the speech model wrote as words come out as digits: "twenty twenty 7" → "2027",
 /// "two hundred and fifty" → "250", "twenty-first" → "21st". A single word under
 /// ten stays a word ("one thing", "the second time") unless a digit is needed ("five percent",
@@ -1095,6 +1106,28 @@ fn words_to_digits(text: &str, small_digits: bool) -> String {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
+        let after_point = out.last().is_some_and(|p| p.eq_ignore_ascii_case("point"))
+            && out.len() >= 2
+            && out[out.len() - 2].ends_with(|c: char| c.is_ascii_digit())
+            && out[out.len() - 2].chars().all(|c| c.is_ascii_digit() || c == '.');
+        // "point two five": each digit after the point, as one number
+        if after_point {
+            let mut frac = String::new();
+            while let Some(t) = tokens.get(i) {
+                let Some(digit) = decimal_digit(t) else { break };
+                frac.push(digit);
+                i += 1;
+                let trail = &t[t.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
+                if !trail.is_empty() {
+                    frac.push_str(trail);
+                    break;
+                }
+            }
+            if !frac.is_empty() {
+                out.push(frac);
+                continue;
+            }
+        }
         let Some(run) = number_run(&tokens, i) else {
             out.push(tokens[i].to_string());
             i += 1;
@@ -1111,32 +1144,9 @@ fn words_to_digits(text: &str, small_digits: bool) -> String {
             i += run.len + y.len;
             continue;
         }
-        let prev = out.last().map(|p| bare(p));
-        let digit = |t: &str| t.len() == 1 && t.chars().all(|c| c.is_ascii_digit()) || ONES[..9].contains(&t) || t == "zero";
-        let after_point = prev.as_deref() == Some("point")
-            && out.len() >= 2
-            && out[out.len() - 2].ends_with(|c: char| c.is_ascii_digit())
-            && out[out.len() - 2].chars().all(|c| c.is_ascii_digit() || c == '.');
-        // "point two five": each digit after the point, as one number
-        if after_point && run.small_word && !run.ordinal {
-            let mut frac = String::new();
-            let mut k = i;
-            while let Some(t) = tokens.get(k).filter(|t| digit(&bare(t)) && !t.starts_with(|c: char| !c.is_alphanumeric())) {
-                let w = bare(t);
-                frac.push_str(&if w.len() == 1 && w.chars().all(|c| c.is_ascii_digit()) { w.clone() } else { number(&w).map_or("0".into(), |(v, _)| v.to_string()) });
-                k += 1;
-                if t.ends_with(|c: char| !c.is_alphanumeric()) {
-                    break;
-                }
-            }
-            let last = tokens[k - 1];
-            out.push(format!("{frac}{}", &last[last.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..]));
-            i = k;
-            continue;
-        }
         // "five percent", "five point two"; not "one point I want to make"
         let needs_digit = next.as_deref() == Some("percent")
-            || next.as_deref() == Some("point") && tokens.get(i + run.len + 1).is_some_and(|t| digit(&bare(t)));
+            || next.as_deref() == Some("point") && tokens.get(i + run.len + 1).is_some_and(|t| decimal_digit(t).is_some());
         let small_as_digit = small_digits
             && !run.ordinal
             && ((2..=9).contains(&run.value) || (run.value == 1 && one_wants_digit(&tokens, &out, i, run.len, &run.trail)));
@@ -1207,6 +1217,11 @@ fn apply_punctuation(text: &str) -> String {
 }
 
 pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, profile: Profile) -> String {
+    clean_with_screen(text, dict, snippets, cfg, profile, dict.screen_words())
+}
+
+/// Borrow this recording's screen names without copying the user's entire dictionary.
+pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, profile: Profile, screen: &[String]) -> String {
     // before strip_fillers, so a sentence-opening filler ("I think. Uh set a reminder.") doesn't
     // leave a lowercase word after "." that looks like a mid-sentence split, and before
     // apply_punctuation so an explicit "full stop" keeps its sentence break
@@ -1233,7 +1248,7 @@ pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, p
         &cfg.symbols,
         profile,
     );
-    s = dict.apply(&s);
+    s = dict.apply_with_screen(&s, screen);
     // after the dictionary, so a swap there ("claude" → "cloud") can't overrule the context
     s = crate::homophones::apply(&s);
     if cfg.spoken_commands {
@@ -1276,6 +1291,24 @@ mod tests {
     /// No dictionary terms, so sound-alike matching cannot touch the words under test.
     fn bare_env() -> (Dictionary, Config) {
         (Dictionary::from_terms(vec![]), Config::default())
+    }
+
+    #[test]
+    fn borrowed_names_are_used_for_one_dictation_only() {
+        let (d, c) = bare_env();
+        let snippets = Snippets::default();
+        let screen = vec!["Vanaja".into()];
+        let said = "Thanks benaja, talk soon.";
+        assert_eq!(super::clean_with_screen(said, &d, &snippets, &c, Profile::Plain, &screen), "Thanks Vanaja, talk soon.");
+        assert_eq!(clean(said, &d, &snippets, &c), said);
+    }
+
+    #[test]
+    fn fillers_leave_nothing_to_paste_but_newlines_survive() {
+        let (d, c) = bare_env();
+        let snippets = Snippets::default();
+        assert_eq!(clean("Um, uh.", &d, &snippets, &c), "");
+        assert_eq!(clean("New line.", &d, &snippets, &c), "\n");
     }
 
     #[test]
@@ -1987,6 +2020,30 @@ Jeff"
             ("I think leaving it as is fine. Um what do you think?", "I think leaving it as is fine. What do you think?"),
         ] {
             assert_eq!(clean(said, &d, &Snippets::default(), &c), want, "{said}");
+        }
+    }
+
+    #[test]
+    fn mixed_decimal_digits_and_words() {
+        let (d, c) = bare_env();
+        for (said, expected) in [
+            ("It took five point 2 five seconds.", "It took 5.25 seconds."),
+            ("It took 5 point 0 five seconds.", "It took 5.05 seconds."),
+            ("It took 5 point two five seconds.", "It took 5.25 seconds."),
+        ] {
+            assert_eq!(clean(said, &d, &Snippets::default(), &c), expected);
+        }
+    }
+
+    #[test]
+    fn opus_v_without_a_minor_version_is_opus_5() {
+        let (d, mut c) = bare_env();
+        for digits in [false, true] {
+            c.small_numbers_as_digits = digits;
+            assert_eq!(
+                clean("Are you using Opus V or Opus 5.5 as a reviewer?", &d, &Snippets::default(), &c),
+                "Are you using Opus 5 or Opus 5.5 as a reviewer?"
+            );
         }
     }
 

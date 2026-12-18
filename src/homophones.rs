@@ -83,9 +83,7 @@ fn join_compounds(tokens: &[&str]) -> Vec<String> {
         if i + 1 < tokens.len() {
             let a = tokens[i];
             let b = tokens[i + 1];
-            let a_core = core(a);
-            let b_core = core(b);
-            if !ends_clause(a) && matches!(a_core.as_str(), "claude" | "cloud") && matches!(b_core.as_str(), "flair" | "flare") {
+            if !ends_clause(a) && matches!(core(a).as_str(), "claude" | "cloud") && matches!(core(b).as_str(), "flair" | "flare") {
                 let lead = &a[..a.find(char::is_alphanumeric).unwrap_or(a.len())];
                 let b_end = b.char_indices().rev().find(|(_, c)| c.is_alphanumeric()).map_or(0, |(idx, c)| idx + c.len_utf8());
                 let trail = &b[b_end..];
@@ -100,40 +98,58 @@ fn join_compounds(tokens: &[&str]) -> Vec<String> {
     out
 }
 
-/// "Fable V 2" / "Fable V two" -> "Fable 5.2": the speech model hears "five" as the letter V
-/// (Jeff, 2026-12-09). Only after a Claude model name and before a single digit, so a spoken
-/// "V" elsewhere stays.
+/// After a Claude model name, read "V" as five, with or without a minor version
+/// ("Opus V" -> "Opus 5", "Fable V two" -> "Fable 5.2").
 fn fix_model_versions(tokens: &[&str]) -> Vec<String> {
     const MODELS: &[&str] = &["fable", "opus", "sonnet", "haiku"];
     const DIGITS: &[&str] = &["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
-        if i + 2 < tokens.len() && MODELS.contains(&core(tokens[i]).as_str()) && !ends_clause(tokens[i]) && tokens[i + 1] == "V" {
-            let d = core(tokens[i + 2]);
+        let token = tokens[i];
+        out.push(token.to_string());
+        i += 1;
+        let Some(trail) = tokens.get(i).and_then(|v| v.strip_prefix('V')) else { continue };
+        if !MODELS.contains(&core(token).as_str()) || ends_clause(token) || trail.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        i += 1;
+        if trail.is_empty() && i < tokens.len() {
+            let d = core(tokens[i]);
             let digit = DIGITS.iter().position(|w| *w == d).or_else(|| d.parse::<usize>().ok().filter(|n| *n < 10));
             if let Some(n) = digit {
-                let trail = &tokens[i + 2][tokens[i + 2].rfind(char::is_alphanumeric).map_or(0, |p| p + 1)..];
-                out.push(tokens[i].to_string());
-                out.push(format!("5.{n}{trail}"));
-                i += 3;
+                let suffix = &tokens[i][tokens[i].rfind(char::is_alphanumeric).map_or(0, |p| p + 1)..];
+                out.push(format!("5.{n}{suffix}"));
+                i += 1;
                 continue;
             }
         }
-        out.push(tokens[i].to_string());
-        i += 1;
+        out.push(format!("5{trail}"));
     }
     out
 }
 
 /// `text` with each pair word spelled the way its neighbours say it was meant.
 pub fn apply(text: &str) -> String {
-    let raw_tokens: Vec<&str> = text.split(' ').collect();
-    let versioned = fix_model_versions(&raw_tokens);
-    let raw_tokens: Vec<&str> = versioned.iter().map(String::as_str).collect();
-    let merged = join_compounds(&raw_tokens);
-    let tokens: Vec<&str> = merged.iter().map(String::as_str).collect();
-    (0..tokens.len()).map(|i| decide(&tokens, i).unwrap_or_else(|| tokens[i].to_string())).collect::<Vec<_>>().join(" ")
+    let mut tokens: Vec<&str> = text.split(' ').collect();
+    let versioned;
+    if text.contains(" V") {
+        versioned = fix_model_versions(&tokens);
+        tokens = versioned.iter().map(String::as_str).collect();
+    }
+    let merged;
+    if tokens.iter().any(|t| t.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"fla"))) {
+        merged = join_compounds(&tokens);
+        tokens = merged.iter().map(String::as_str).collect();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, token) in tokens.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(decide(&tokens, i).as_deref().unwrap_or(token));
+    }
+    out
 }
 
 /// The rewritten token at `i`, or None to leave it.
@@ -291,7 +307,10 @@ mod tests {
         assert_eq!(apply("use Fable V 2, please"), "use Fable 5.2, please");
         assert_eq!(apply("use Fable V two."), "use Fable 5.2.");
         assert_eq!(apply("Opus V 1 is out"), "Opus 5.1 is out");
-        assert_eq!(apply("Fable V is fast"), "Fable V is fast");
+        assert_eq!(apply("Fable V is fast"), "Fable 5 is fast");
+        assert_eq!(apply("Sonnet V, or Haiku V?"), "Sonnet 5, or Haiku 5?");
+        assert_eq!(apply("Opus V"), "Opus 5");
+        assert_eq!(apply("Opus V2 and Henry V"), "Opus V2 and Henry V");
         assert_eq!(apply("the V 2 chip"), "the V 2 chip");
         assert_eq!(apply("Fable, V 2"), "Fable, V 2");
     }

@@ -3,6 +3,8 @@
 //! dictation, and each chunk Parakeet decodes at a pause replaces the preview's words for that
 //! stretch, so the caption firms up as you go.
 
+pub use crate::model_fetch::is_installed;
+use crate::model_fetch::MODEL_FILES as FILES;
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
@@ -22,8 +24,6 @@ pub enum PreviewCmd {
     Stop,
 }
 
-const FILES: [&str; 4] = ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"];
-
 /// No words before this much audio: a fragment decodes to noise.
 const FIRST: usize = 16_000 / 2;
 /// Decode again after this much new audio. Streaming models were tried first: Kroko only
@@ -34,11 +34,6 @@ const EVERY: usize = 16_000 * 4 / 10;
 const WINDOW: usize = 16_000 * 8;
 /// Recognition threads: the final decode keeps the rest of the cores.
 const THREADS: i32 = 2;
-
-/// The encoder only appears after the final rename in `model_fetch::extract`.
-pub fn is_installed(dir: &Path) -> bool {
-    dir.join(FILES[0]).is_file()
-}
 
 /// A small Parakeet (110M) that re-reads the speech since the last commit as it grows, the way
 /// FluidVoice previews with offline models. It never streams, so its text is cased and
@@ -79,7 +74,7 @@ impl PreviewAudio {
 impl Engine {
     pub fn load(dir: &Path) -> Result<Engine> {
         for f in FILES {
-            if !dir.join(f).exists() {
+            if !crate::model_fetch::nonempty_file(&dir.join(f)) {
                 return Err(anyhow!("preview model file missing: {}", dir.join(f).display()));
             }
         }
@@ -222,11 +217,17 @@ where
                                 Err(_) => break,
                             }
                         }
+                        // A queued commit replaces this entire audio window.
+                        if matches!(next, Some(PreviewCmd::Commit(_))) {
+                            continue;
+                        }
                         let t0 = Instant::now();
                         if let Some(heard) = e.decode_due() {
                             stats.decoded(t0.elapsed(), !heard.is_empty());
-                            text.tail(heard);
-                            emit(&text, &clean, &mut sent, &out);
+                            if heard != text.tail {
+                                text.tail(heard);
+                                emit(&text, &clean, &mut sent, &out);
+                            }
                         }
                     }
                     PreviewCmd::Commit(t) => {
@@ -301,17 +302,24 @@ fn emit(text: &Composer, clean: &impl Fn(&str) -> String, sent: &mut String, out
 /// The end of `text` that fits in `max` characters, cut at a word and led by an ellipsis, so the
 /// words being spoken stay in view.
 pub fn tail_of(text: &str, max: usize) -> String {
-    let n = text.chars().count();
-    if n <= max {
+    if max == 0 {
+        return String::new();
+    }
+    // Walk only the visible suffix. Keep the first word if it fits exactly.
+    let mut chars = text.char_indices().rev();
+    let Some((boundary, previous)) = chars.nth(max - 1) else { return text.to_string() };
+    if boundary == 0 {
         return text.to_string();
     }
-    let keep: String = text.chars().skip(n - max.saturating_sub(1)).collect();
-    // drop a word cut in half, unless the whole tail is one word
-    let keep = match keep.find(' ') {
-        Some(i) if i + 1 < keep.len() => keep[i + 1..].to_string(),
-        _ => keep,
-    };
-    format!("…{keep}")
+    let mut keep = &text[boundary + previous.len_utf8()..];
+    if !previous.is_whitespace() {
+        if let Some((_, rest)) = keep.split_once(char::is_whitespace) {
+            if !rest.is_empty() {
+                keep = rest;
+            }
+        }
+    }
+    format!("…{}", keep.trim_start())
 }
 
 #[cfg(test)]
@@ -357,6 +365,13 @@ mod tests {
         c.tail("there".into());
         c.reset();
         assert_eq!(c.raw(), "");
+    }
+
+    #[test]
+    fn exact_word_boundary_and_tiny_caption_limits() {
+        assert_eq!(tail_of("first café now", 9), "…café now");
+        assert_eq!(tail_of("first café now", 1), "…");
+        assert_eq!(tail_of("first café now", 0), "");
     }
 
     #[test]

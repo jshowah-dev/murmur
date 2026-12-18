@@ -91,7 +91,11 @@ impl State {
             let t0 = Instant::now();
             let before = crate::stt::Usage::now();
             let samples = self.speech.buffered();
-            let (text, split_ms) = self.speech.decode(rec);
+            let (text, split_ms) = if self.recording {
+                self.speech.decode(rec)
+            } else {
+                (String::new(), self.speech.decode_final(rec))
+            };
             let ms = t0.elapsed().as_millis() - split_ms;
             // "slow" marks the stalls: what the process used across one says what it waited on
             let slow = if ms > 3 * crate::stt::expected_ms(samples) { " slow" } else { "" };
@@ -154,7 +158,8 @@ impl State {
         // decodes. Read at release: the profile belongs to the window that receives the text.
         // An edit pastes over the selection and needs neither.
         let screen = self.screen.take();
-        let lookup = (!edit).then(|| {
+        let enough_speech = self.speech.speech_samples() >= MIN_SPEECH_SAMPLES;
+        let lookup = (!edit && enough_speech).then(|| {
             let cfg = self.cfg.clone();
             thread::spawn(move || {
                 let profile = if cfg.format_by_context { context::detect(&cfg) } else { Profile::Plain };
@@ -169,7 +174,7 @@ impl State {
         });
         self.last_used = Instant::now();
         let tail_secs = self.speech.buffered() as f32 / 16_000.0;
-        if self.speech.speech_samples() >= MIN_SPEECH_SAMPLES && self.speech.buffered() > 0 {
+        if enough_speech && self.speech.buffered() > 0 {
             self.decode_chunk();
         }
         let decoded = Instant::now();
@@ -199,12 +204,14 @@ impl State {
         log::info!("profile: {}, {} names on screen", profile.name(), screen.len());
         let cleaned = {
             let d = self.dict.lock().unwrap_or_else(|e| e.into_inner());
-            if screen.is_empty() {
-                cleanup::clean(&raw, &d, &self.snippets.current, &self.cfg, profile)
-            } else {
-                cleanup::clean(&raw, &d.with_screen_words(screen), &self.snippets.current, &self.cfg, profile)
-            }
+            cleanup::clean_with_screen(&raw, &d, &self.snippets.current, &self.cfg, profile, &screen)
         };
+        // A filler-only dictation must not overwrite the clipboard or a selection.
+        // An explicit newline is meaningful, so don't trim here.
+        if cleaned.is_empty() {
+            let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject: None, at: Instant::now() }));
+            return;
+        }
         let cleaned = crate::rewrite::rewrite(&self.cfg, &cleaned).unwrap_or(cleaned);
         let cleaned_at = Instant::now();
         if self.cfg.keep_corpus {

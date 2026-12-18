@@ -33,6 +33,9 @@ impl History {
         History { cap, items: VecDeque::with_capacity(cap) }
     }
     pub fn push(&mut self, e: Entry) {
+        if self.cap == 0 {
+            return;
+        }
         if self.items.len() == self.cap {
             self.items.pop_front();
         }
@@ -64,6 +67,14 @@ mod tests {
 
     fn e(s: &str) -> Entry {
         Entry { raw: s.into(), cleaned: s.into(), inject: None, at: Instant::now() }
+    }
+
+    #[test]
+    fn zero_capacity_keeps_nothing() {
+        let mut history = History::new(0);
+        history.push(e("one"));
+        history.push(e("two"));
+        assert!(history.last().is_none());
     }
 
     #[test]

@@ -116,9 +116,15 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The encoder only appears after the final rename in `extract`, so a half-unpacked model never counts.
+pub(crate) const MODEL_FILES: [&str; 4] = ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"];
+
+pub fn nonempty_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Both the main recognizer and live preview need all four files.
 pub fn is_installed(model_dir: &Path) -> bool {
-    model_dir.join("encoder.int8.onnx").is_file()
+    MODEL_FILES.iter().all(|f| nonempty_file(&model_dir.join(f)))
 }
 
 /// Downloads in Range requests of `chunk` bytes. ureq only offers a total body timeout per
@@ -169,9 +175,15 @@ impl Fetcher {
         cancel: &AtomicBool,
     ) -> Result<PathBuf, FetchError> {
         let target = dir.join(&asset.file);
-        if target.is_file() {
-            progress(asset.size);
-            return Ok(target);
+        // A cached installer or model can have changed since the original download.
+        // Keep it in place until a verified replacement is ready.
+        if target.metadata().is_ok_and(|m| m.is_file() && m.len() == asset.size) {
+            let mut hasher = Sha256::new();
+            hash_file(&target, &mut hasher, cancel)?;
+            if hex(hasher.finalize().as_slice()) == asset.sha256 {
+                progress(asset.size);
+                return Ok(target);
+            }
         }
         fs::create_dir_all(dir)?;
         let part = dir.join(format!("{}.part", asset.file));
@@ -182,7 +194,7 @@ impl Fetcher {
         }
         let mut hasher = Sha256::new();
         if have > 0 {
-            hash_file(&part, &mut hasher)?;
+            hash_file(&part, &mut hasher, cancel)?;
         }
         let mut out = OpenOptions::new().create(true).append(true).open(&part)?;
         progress(have);
@@ -260,10 +272,13 @@ fn copy(
     }
 }
 
-fn hash_file(path: &Path, hasher: &mut Sha256) -> std::io::Result<()> {
+fn hash_file(path: &Path, hasher: &mut Sha256, cancel: &AtomicBool) -> Result<(), FetchError> {
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FetchError::Cancelled);
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             return Ok(());
@@ -411,10 +426,16 @@ mod tests {
     }
 
     #[test]
-    fn installed_only_with_encoder() {
+    fn installed_only_with_complete_model() {
         let d = tmp("installed");
         assert!(!is_installed(&d));
-        fs::write(d.join("encoder.int8.onnx"), b"x").unwrap();
+        for f in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx"] {
+            fs::write(d.join(f), b"x").unwrap();
+            assert!(!is_installed(&d));
+        }
+        fs::write(d.join("tokens.txt"), b"").unwrap();
+        assert!(!is_installed(&d));
+        fs::write(d.join("tokens.txt"), b"x").unwrap();
         assert!(is_installed(&d));
     }
 
@@ -679,6 +700,16 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_cached_download_is_replaced_even_at_the_right_size() {
+        let d = data(2500);
+        let (url, _) = serve(d.clone(), Mode::Range);
+        let dir = tmp("damaged");
+        fs::write(dir.join("blob.bin"), vec![0; d.len()]).unwrap();
+        let path = fetcher().download(&asset_for(&url, &d), &dir, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert!(fs::read(path).unwrap() == d);
+    }
+
+    #[test]
     fn existing_target_is_returned_without_request() {
         let d = data(2500);
         let (url, seen) = serve(d.clone(), Mode::Range);
@@ -693,7 +724,9 @@ mod tests {
     fn make_archive(dir: &Path) -> PathBuf {
         let src = dir.join("src tree");
         fs::create_dir_all(src.join("fixture-model")).unwrap();
-        fs::write(src.join("fixture-model").join("encoder.int8.onnx"), b"x").unwrap();
+        for file in MODEL_FILES {
+            fs::write(src.join("fixture-model").join(file), b"x").unwrap();
+        }
         let archive = dir.join("fixture-model.tar.bz2");
         let st = std::process::Command::new(tar_exe())
             .arg("-cjf")
@@ -747,7 +780,7 @@ mod tests {
         let archive = make_archive(&dir);
         let mut last = None;
         extract(&archive, &dir, &mut |n| last = Some(n)).unwrap();
-        assert_eq!(last, Some(1), "the fixture's only file is 1 byte");
+        assert_eq!(last, Some(MODEL_FILES.len() as u64), "one byte per file");
     }
 
     #[test]

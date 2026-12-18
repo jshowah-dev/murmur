@@ -424,6 +424,11 @@ fn install(models: &Path, cancel: &AtomicBool, tx: &Sender<Msg>, ctx: &egui::Con
     };
     log::info!("model setup: downloading into {}", models.display());
     fetcher.download(&vad, models, &mut |n| report(n), cancel)?;
+    // The detector alone may have gone missing. Don't fetch another 482 MB in that case.
+    let dir = models.join(parakeet.file.trim_end_matches(".tar.bz2"));
+    if model_fetch::is_installed(&dir) {
+        return Ok(());
+    }
     fetcher.download(&parakeet, models, &mut |n| report(vad.size + n), cancel)?;
     let _ = tx.send(Msg::Unpacking(0));
     ctx.request_repaint();

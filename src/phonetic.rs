@@ -59,6 +59,34 @@ pub fn spelled_close(a: &str, b: &str) -> bool {
 /// Tight edit distance for fuzzy screen-name matching: at most 2 edits and <= 1/3 of length
 /// ("benaja"/"Vanaja", "Shawa"/"Showah"), blocking 3-edit long-word collisions ("repeating"/"Replying").
 pub fn spelled_near_name(a: &str, b: &str) -> bool {
+    // Most comparisons are short ASCII names. Keep one edit-distance row on
+    // the stack and stop as soon as every path exceeds the allowed distance.
+    if a.len().max(b.len()) <= 64 && a.is_ascii() && b.is_ascii() {
+        let limit = (a.len().max(b.len()) / 3).min(2);
+        if a.len().abs_diff(b.len()) > limit {
+            return false;
+        }
+        let mut row = [0usize; 65];
+        for (i, cell) in row[..=b.len()].iter_mut().enumerate() {
+            *cell = i;
+        }
+        for (i, x) in a.bytes().enumerate() {
+            let mut diagonal = row[0];
+            row[0] = i + 1;
+            let mut best = row[0];
+            for (j, y) in b.bytes().enumerate() {
+                let above = row[j + 1];
+                let cost = usize::from(!x.eq_ignore_ascii_case(&y));
+                row[j + 1] = (diagonal + cost).min(1 + above.min(row[j]));
+                best = best.min(row[j + 1]);
+                diagonal = above;
+            }
+            if best > limit {
+                return false;
+            }
+        }
+        return row[b.len()] <= limit;
+    }
     let la = a.to_ascii_lowercase();
     let lb = b.to_ascii_lowercase();
     let dist = levenshtein(&la, &lb);
@@ -78,6 +106,21 @@ pub fn similar(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_name_matching_agrees_with_full_edit_distance() {
+        let mut words = vec![String::new(), "Élodie".into(), "x".repeat(64), "X".repeat(65)];
+        for n in 1..128u32 {
+            words.push(format!("{n:b}").replace('1', "A").replace('0', "b"));
+        }
+        for a in &words {
+            for b in &words {
+                let dist = levenshtein(&a.to_ascii_lowercase(), &b.to_ascii_lowercase());
+                let expected = dist <= 2 && dist * 3 <= a.chars().count().max(b.chars().count());
+                assert_eq!(spelled_near_name(a, b), expected, "{a} vs {b}");
+            }
+        }
+    }
 
     #[test]
     fn hob_and_hawb_share_a_key() {

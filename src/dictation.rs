@@ -92,10 +92,20 @@ impl Dictation {
     /// Decodes the buffered speech and keeps its text. Returns the chunk's text as decoded, before
     /// the split before it is checked, and the milliseconds that check took.
     pub fn decode(&mut self, rec: &Recognizer) -> (String, u128) {
-        let text = rec.transcribe(&self.buf);
+        self.decode_chunk(rec, true)
+    }
+
+    /// The last chunk still checks its leading split, but has no following split
+    /// to save three seconds of audio for.
+    pub fn decode_final(&mut self, rec: &Recognizer) -> u128 {
+        self.decode_chunk(rec, false).1
+    }
+
+    fn decode_chunk(&mut self, rec: &Recognizer, more: bool) -> (String, u128) {
+        let mut text = rec.transcribe(&self.buf);
         let mut split_ms = 0;
         if !text.is_empty() {
-            let mut next = text.clone();
+            let mut next = if more { text.clone() } else { std::mem::take(&mut text) };
             // a sentence end before the split or a capital after it may be the model's, not the speaker's
             if let Some(prev) = self.texts.last_mut().filter(|p| suspect_seam(p, &next) && !self.seam_tail.is_empty()) {
                 let t0 = Instant::now();
@@ -112,7 +122,9 @@ impl Dictation {
             }
             self.texts.push(next);
             self.seam_tail.clear();
-            self.seam_tail.extend_from_slice(&self.buf[self.buf.len().saturating_sub(SEAM_SIDE)..]);
+            if more {
+                self.seam_tail.extend_from_slice(&self.buf[self.buf.len().saturating_sub(SEAM_SIDE)..]);
+            }
         }
         self.buf = Vec::new();
         (text, split_ms)
@@ -129,7 +141,7 @@ impl Dictation {
 
     /// The whole recording's text, which leaves this empty.
     pub fn take_text(&mut self) -> String {
-        let text = std::mem::take(&mut self.texts).join(" ");
+        let text = if self.texts.len() == 1 { self.texts.pop().unwrap() } else { self.texts.join(" ") };
         self.clear();
         text
     }

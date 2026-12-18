@@ -232,8 +232,8 @@ impl Dictionary {
     /// ("vanaja"), or one spelled within a letter or two of it ("Benaja"). The name is on screen,
     /// in the very field being dictated into, so a looser match than the dictionary's is safe;
     /// common words and acronyms are never changed.
-    fn screen_lookup(&self, core: &str) -> Option<&str> {
-        if self.screen.is_empty() {
+    fn screen_lookup<'a>(screen: &'a [String], core: &str) -> Option<&'a str> {
+        if screen.is_empty() {
             return None;
         }
         let n = core.chars().count();
@@ -242,17 +242,25 @@ impl Dictionary {
         if n < 3 || core.contains('\'') || phonetic::is_common(core) || !core.chars().all(char::is_alphabetic) || core.chars().all(char::is_uppercase) {
             return None;
         }
-        if let Some(w) = self.screen.iter().find(|w| w.eq_ignore_ascii_case(core)) {
+        if let Some(w) = screen.iter().find(|w| w.eq_ignore_ascii_case(core)) {
             return Some(w);
         }
-        self.screen
+        screen
             .iter()
             .map(String::as_str)
-            .find(|w| w.chars().count().abs_diff(n) <= 1 && !is_word_inflection(core, w) && phonetic::spelled_near_name(w, core))
+            .find(|w| w.chars().count().abs_diff(n) <= 1 && phonetic::spelled_near_name(w, core) && !is_word_inflection(core, w))
+    }
+
+    pub(crate) fn screen_words(&self) -> &[String] {
+        &self.screen
     }
 
     pub fn apply(&self, text: &str) -> String {
-        if self.terms.is_empty() && self.screen.is_empty() {
+        self.apply_with_screen(text, &self.screen)
+    }
+
+    pub(crate) fn apply_with_screen(&self, text: &str, screen: &[String]) -> String {
+        if self.terms.is_empty() && screen.is_empty() {
             return text.to_string();
         }
         // Each token can be compared with every phrase. Split punctuation and suffixes once.
@@ -292,9 +300,9 @@ impl Dictionary {
             // a screen name whole first: "Jones" isn't "Jon" plus "es"
             let found = self.phonetic_lookup(first.stem)
                 .map(|w| (w, first.suffix))
-                .or_else(|| self.screen_lookup(first.core).map(|w| (w, "")))
+                .or_else(|| Self::screen_lookup(screen, first.core).map(|w| (w, "")))
                 .or_else(|| {
-                    if first.suffix.is_empty() { None } else { self.screen_lookup(first.stem).map(|w| (w, first.suffix)) }
+                    if first.suffix.is_empty() { None } else { Self::screen_lookup(screen, first.stem).map(|w| (w, first.suffix)) }
                 });
             if let Some((written, suffix)) = found {
                 append_term(&mut out, first.lead, written, suffix, first.trail);

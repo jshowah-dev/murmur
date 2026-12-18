@@ -130,26 +130,18 @@ pub fn upgrade_email_apps(cfg: &mut Config) -> Result<bool> {
     Ok(true)
 }
 
-/// `text` with its top-level `email_apps = [...]`, over however many lines, replaced by `apps`.
+// Use the TOML parser's byte ranges so comments, strings and nested tables cannot
+// change which lines a settings edit replaces.
+fn setting_span(text: &str, key: &str) -> Option<std::ops::Range<usize>> {
+    let fields: std::collections::HashMap<String, toml::Spanned<toml::Value>> = toml::from_str(text).ok()?;
+    Some(fields.get(key)?.span())
+}
+
 fn set_email_apps_lines(text: &str, apps: &[String]) -> String {
-    let set = format!("email_apps = [\n{}]\n", apps.iter().map(|a| format!("    \"{a}\",\n")).collect::<String>());
-    let mut out = String::with_capacity(text.len() + set.len());
-    let (mut in_table, mut depth, mut done) = (false, 0i32, false);
-    for line in text.split_inclusive('\n') {
-        in_table |= line.trim_start().starts_with('[') && depth == 0;
-        if depth > 0 {
-            depth += line.matches('[').count() as i32 - line.matches(']').count() as i32;
-            continue;
-        }
-        let starts = line.trim_start().strip_prefix("email_apps").map(str::trim_start).is_some_and(|r| r.starts_with('='));
-        if starts && !in_table && !done {
-            depth = line.matches('[').count() as i32 - line.matches(']').count() as i32;
-            out.push_str(&set);
-            done = true;
-        } else {
-            out.push_str(line);
-        }
-    }
+    let Some(span) = setting_span(text, "email_apps") else { return text.to_string() };
+    let items = apps.iter().map(|a| format!("    {},\n", toml::Value::String(a.clone()))).collect::<String>();
+    let mut out = text.to_string();
+    out.replace_range(span, &format!("[\n{items}]"));
     out
 }
 
@@ -398,33 +390,19 @@ pub fn chord_vks() -> Vec<u16> {
 /// `text` (a config.toml) with its `ptt_key` set to `name`. Only that line changes, and it keeps
 /// its trailing comment; a file without the line gets it at the top.
 pub fn set_ptt_key_line(text: &str, name: &str) -> String {
-    let set = format!("ptt_key = \"{name}\"");
-    let mut out = String::with_capacity(text.len() + set.len() + 1);
-    let mut done = false;
-    let mut in_table = false;
-    for line in text.split_inclusive('\n') {
-        in_table |= line.trim_start().starts_with('[');
-        let value = line.trim_start().strip_prefix("ptt_key").map(str::trim_start).and_then(|r| r.strip_prefix('='));
-        match value {
-            Some(value) if !done && !in_table => {
-                let value = value.trim_start();
-                // what follows the quoted value: a comment, the line ending
-                let tail = value.chars().next().filter(|q| matches!(q, '"' | '\'')).and_then(|q| value[1..].find(q).map(|end| &value[end + 2..]));
-                out.push_str(&set);
-                out.push_str(tail.unwrap_or(&line[line.trim_end_matches(['\r', '\n']).len()..]));
-                done = true;
-            }
-            _ => out.push_str(line),
-        }
-    }
-    if done { out } else { format!("{set}\n{out}") }
+    let set = format!("ptt_key = {}", toml::Value::String(name.into()));
+    let Some(span) = setting_span(text, "ptt_key") else { return format!("{set}\n{text}") };
+    let start = text[..span.start].rfind('\n').map_or(0, |i| i + 1);
+    format!("{}{set}{}", &text[..start], &text[span.end..])
 }
 
 /// Stores `name` as the PTT key in config.toml, leaving the rest of the file as it was written.
 pub fn save_ptt_key(name: &str) -> Result<()> {
     let path = config_dir().join("config.toml");
     let text = if path.exists() { std::fs::read_to_string(&path).context("read config.toml")? } else { String::new() };
-    write_with_backup(&path, &set_ptt_key_line(&text, name))
+    let edited = set_ptt_key_line(&text, name);
+    toml::from_str::<Config>(&edited).context("validate edited config.toml")?;
+    write_with_backup(&path, &edited)
 }
 
 impl Config {
@@ -520,6 +498,18 @@ mod tests {
         assert!(c.format_by_context);
         assert_eq!(c.email_apps, vec!["OUTLOOK.EXE", "olk.exe", "thunderbird.exe", "com.apple.mail", "com.microsoft.Outlook", "org.mozilla.thunderbird"]);
         assert_eq!(c.email_titles, vec!["Gmail", "Outlook", "Proton Mail", "Yahoo Mail"]);
+    }
+
+    #[test]
+    fn settings_edits_respect_quoted_keys_and_brackets_in_comments() {
+        let text = "email_apps = [\"old\"] # [legacy\nthreads = 4\n\"ptt_key\" = 'RAlt' # keep\n";
+        let edited = set_email_apps_lines(text, &["new".into()]);
+        assert!(edited.ends_with(" # [legacy\nthreads = 4\n\"ptt_key\" = 'RAlt' # keep\n"));
+        let edited = set_ptt_key_line(&edited, "F13");
+        let cfg: Config = toml::from_str(&edited).unwrap();
+        assert_eq!(cfg.ptt_key, "F13");
+        assert_eq!(cfg.threads, Some(4));
+        assert_eq!(cfg.email_apps, ["new"]);
     }
 
     #[test]

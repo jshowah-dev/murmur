@@ -156,8 +156,8 @@ pub struct Recognizer {
 
 impl Recognizer {
     pub fn load(dir: &Path, threads: i32) -> Result<Recognizer> {
-        for f in ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"] {
-            if !dir.join(f).exists() {
+        for f in crate::model_fetch::MODEL_FILES {
+            if !crate::model_fetch::nonempty_file(&dir.join(f)) {
                 return Err(anyhow!("model file missing: {}", dir.join(f).display()));
             }
         }

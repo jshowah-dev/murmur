@@ -38,7 +38,7 @@ fn dictate(rec: &Recognizer, cfg: &Config, audio: &[f32], period: bool) -> (Stri
     }
     speech.add(vad.flush());
     if speech.buffered() > 0 {
-        speech.decode(rec);
+        speech.decode_final(rec);
         chunks += 1;
     }
     let raw = speech.take_text();
