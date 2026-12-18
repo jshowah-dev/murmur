@@ -297,7 +297,22 @@ pub fn download(r: &Release, dir: &Path, progress: &mut dyn FnMut(u64)) -> Resul
     })?;
     let sha256 = parse_sha256_file(&text).ok_or(FetchError::ChecksumMismatch)?;
     let asset = Asset { url: r.setup_url.clone(), file: installer_name(&r.tag), sha256, size: r.setup_size };
-    Fetcher::standard().download(&asset, dir, progress, &AtomicBool::new(false))
+    download_installer(&asset, dir, progress)
+}
+
+// A slow GitHub connection can trickle bytes for two minutes. Give each range
+// ten seconds on the first connection, then resume once on a fresh connection
+// with the normal allowance for slow links. Keep model downloads unchanged.
+pub(crate) fn download_installer(asset: &Asset, dir: &Path, progress: &mut dyn FnMut(u64)) -> Result<PathBuf, FetchError> {
+    let cancel = AtomicBool::new(false);
+    let first = Fetcher::new(8 * 1024 * 1024, Duration::from_secs(10));
+    match first.download(asset, dir, progress, &cancel) {
+        Err(FetchError::Interrupted(reason)) => {
+            log::warn!("installer download interrupted ({reason}), reconnecting once");
+            Fetcher::standard().download(asset, dir, progress, &cancel)
+        }
+        result => result,
+    }
 }
 
 /// Starts the installer and returns; the caller quits Murmur so the files are free.

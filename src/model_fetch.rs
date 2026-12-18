@@ -482,6 +482,7 @@ mod tests {
         Stall,
         Empty206,
         RedirectThenRange,
+        InterruptFirst,
     }
 
     type Seen = Arc<Mutex<Vec<(String, Option<(usize, usize)>)>>>;
@@ -535,6 +536,10 @@ mod tests {
         match mode {
             Mode::NotFound => head(s, "404 Not Found", 0),
             Mode::Empty206 => head(s, "206 Partial Content", 0),
+            Mode::InterruptFirst if range.is_some_and(|(start, _)| start == 0) => {
+                head(s, "206 Partial Content", data.len())?;
+                s.write_all(&data[..10])
+            }
             Mode::Stall => {
                 head(s, "206 Partial Content", data.len())?;
                 s.write_all(&data[..10])?;
@@ -666,6 +671,25 @@ mod tests {
         let (url, _) = serve(d.clone(), Mode::NotFound);
         let r = fetcher().download(&asset_for(&url, &d), &tmp("404"), &mut |_| {}, &AtomicBool::new(false));
         assert!(matches!(r, Err(FetchError::Http(404))));
+    }
+
+    #[test]
+    fn installer_reconnects_at_the_first_missing_byte() {
+        let d = data(1000);
+        let (url, seen) = serve(d.clone(), Mode::InterruptFirst);
+        let dir = tmp("resume installer");
+        let path = crate::update::download_installer(&asset_for(&url, &d), &dir, &mut |_| {}).unwrap();
+        assert_eq!(fs::read(path).unwrap(), d);
+        assert_eq!(ranges(&seen), [Some((0, 999)), Some((10, 999))]);
+    }
+
+    #[test]
+    fn installer_only_retries_once() {
+        let d = data(1000);
+        let (url, seen) = serve(d.clone(), Mode::Empty206);
+        let err = crate::update::download_installer(&asset_for(&url, &d), &tmp("installer stall"), &mut |_| {}).unwrap_err();
+        assert!(matches!(err, FetchError::Interrupted(_)));
+        assert_eq!(ranges(&seen).len(), 2);
     }
 
     #[test]
