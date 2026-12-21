@@ -191,7 +191,7 @@ Turn both off, along with email formatting, with `format_by_context = false`.
 
 ### Keeping history
 
-Tick **Settings → General → Keep history after Murmur quits**. From then on, dictations are saved as plain text in `history.jsonl` in the config folder, up to 5,000. Entries you delete in History are removed from the file, and turning the setting off deletes it.
+Tick **Settings → General → Keep history after Murmur quits**. From then on, dictations are saved as plain text in `history.jsonl` in the config folder, up to 5,000. Entries you delete in History are removed from the file, and turning the setting off deletes it and clears the History window.
 
 ### Let Claude read your dictations
 
