@@ -173,6 +173,7 @@ const CODE_APPS: &[&str] = &[
     "com.jetbrains.pycharm",
     "com.jetbrains.rustrover",
     "com.sublimetext.4",
+    "com.t3tools.t3code",
     "com.apple.Terminal",
     "com.googlecode.iterm2",
     "com.mitchellh.ghostty",

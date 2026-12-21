@@ -106,6 +106,9 @@ fn before_cue(s: &str) -> &str {
 }
 
 fn capitalise(s: &str) -> String {
+    if crate::code_names::opens_with_file(s) {
+        return s.to_string();
+    }
     let mut chars = s.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

@@ -344,7 +344,7 @@ fn mend_splits(text: &str) -> String {
     // Pass 1: sentence-end mark followed by a lowercase word.
     let mut carried_question = false;
     for i in 0..tokens.len() {
-        let next_lower = tokens.get(i + 1).and_then(|n| n.chars().next()).is_some_and(char::is_lowercase);
+        let next_lower = tokens.get(i + 1).is_some_and(|n| n.starts_with(char::is_lowercase) && !crate::code_names::opens_with_file(n));
         if next_lower {
             if let Some(mark) = ends_single_sentence_mark(&tokens[i]) {
                 tokens[i].pop();
@@ -498,7 +498,7 @@ fn tidy(text: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut cap = true;
     let mut prev = ' ';
-    for ch in s.chars() {
+    for (i, ch) in s.char_indices() {
         // a dot inside a word is not a sentence end: "showah.co", not "showah.Co"
         if cap && matches!(prev, '.' | '!' | '?') && !ch.is_whitespace() {
             cap = false;
@@ -508,7 +508,11 @@ fn tidy(text: &str) -> String {
             out.push(' ');
         }
         if cap && ch.is_alphabetic() {
-            out.extend(ch.to_uppercase());
+            if crate::code_names::opens_with_file(&s[i..]) {
+                out.push(ch);
+            } else {
+                out.extend(ch.to_uppercase());
+            }
             cap = false;
         } else {
             out.push(ch);
@@ -1337,6 +1341,22 @@ mod tests {
             super::clean_with_screen("Open to do list dot tsx and turn on small numbers as digits.", &d, &none, &c, Profile::Code, &[], &names),
             "Open TodoList.tsx and turn on small_numbers_as_digits."
         );
+    }
+
+    /// Jeff in T3 Code, 2026-12-21: said "user profile dot rs", got "Userprofile.rs".
+    #[test]
+    fn jeffs_user_profile_dot_rs_comes_out_right() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        let profile = crate::context::classify("com.t3tools.t3code", "", &c);
+        let names = crate::code_names::find("Edit src/user_profile.rs next.");
+        for heard in ["userprofile.rs", "User profile dot rs."] {
+            let got = super::clean_with_screen(heard, &d, &none, &c, profile, &[], &names);
+            assert_eq!(got.trim_end_matches('.'), "user_profile.rs", "{heard}");
+        }
+        assert_eq!(super::clean("userprofile.rs", &d, &none, &c, profile), "userprofile.rs", "not on screen");
+        assert_eq!(clean("userprofile.rs is long. main.rs isn't. Okay, go.", &d, &none, &c), "userprofile.rs is long. main.rs isn't. Okay, go.");
+        assert_eq!(clean("Number one, fix it. Number two, main.rs needs a test.", &d, &none, &c), "1. Fix it\n2. main.rs needs a test");
     }
 
     #[test]

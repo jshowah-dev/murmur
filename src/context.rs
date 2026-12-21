@@ -279,7 +279,7 @@ mod tests {
         for exe in ["com.tinyspeck.slackmacgap", "com.apple.MobileSMS", "com.microsoft.teams2", "slack.exe", "ms-teams.exe"] {
             assert_eq!(classify(exe, "", &c), Profile::Chat, "{exe}");
         }
-        for exe in ["com.microsoft.VSCode", "com.apple.Terminal", "dev.zed.Zed", "Code.exe", "WindowsTerminal.exe"] {
+        for exe in ["com.microsoft.VSCode", "com.apple.Terminal", "dev.zed.Zed", "Code.exe", "WindowsTerminal.exe", "com.t3tools.t3code"] {
             assert_eq!(classify(exe, "", &c), Profile::Code, "{exe}");
         }
         assert_eq!(classify("com.google.Chrome", "general (Channel) - Acme - Slack", &c), Profile::Chat);

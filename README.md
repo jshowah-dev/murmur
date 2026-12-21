@@ -174,7 +174,7 @@ Limits: the greeting and sign-off are recognised from the punctuation the speech
 
 In a chat app, a one-sentence message loses its final full stop ("On my way"). Question marks, exclamation points and longer messages are unchanged. Browser tabs count when their title contains one of the `chat_titles`.
 
-In an editor or terminal, Murmur spells file and function names the way the text you're working in does: with `user_profile.rs` on screen, "user profile dot rs" is written `user_profile.rs`. A two-word name is only changed next to a word like "function" or "setting". This needs `screen_words`, and an app that lets Murmur read the focused text; not all editors and terminals do.
+In an editor, a terminal or T3 Code, Murmur spells file and function names the way the text you're working in does: with `user_profile.rs` on screen, "user profile dot rs" is written `user_profile.rs`. A two-word name is only changed next to a word like "function" or "setting". This needs `screen_words`, and an app that lets Murmur read the focused text; not all editors and terminals do.
 
 Turn both off, along with email formatting, with `format_by_context = false`.
 

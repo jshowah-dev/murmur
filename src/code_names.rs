@@ -29,6 +29,11 @@ fn is_file(name: &str) -> bool {
     })
 }
 
+/// True when `text` opens with a file name, which keeps its lowercase first letter in a sentence.
+pub fn opens_with_file(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|t| is_file(t.trim_end_matches(|c: char| !c.is_alphanumeric())))
+}
+
 /// The letters and digits alone, which is all that speaking a name keeps of it.
 fn key(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
