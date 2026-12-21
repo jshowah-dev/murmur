@@ -89,9 +89,9 @@ fn has_words(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
 }
 
-/// "p.m", "u.s", "ph.d": the full stop after it is its own.
+/// "p.m", "u.s", "ph.d": the full stop after it is its own. Not "ui.rs" or "x.co".
 pub fn initials(stem: &str) -> bool {
-    stem.contains('.') && stem.split('.').all(|p| (1..=2).contains(&p.len()) && p.chars().all(char::is_alphabetic))
+    stem == "ph.d" || stem.contains('.') && stem.split('.').all(|p| p.chars().count() == 1 && p.chars().all(char::is_alphabetic))
 }
 
 /// The word before a full stop, when the full stop is part of it: "Dr.", "etc.", "p.m."
@@ -125,7 +125,7 @@ fn before_cue(s: &str) -> &str {
     s
 }
 
-fn capitalise(s: &str, files: bool) -> String {
+pub fn capitalise(s: &str, files: bool) -> String {
     if files && crate::code_names::opens_with_file(s) {
         return s.to_string();
     }

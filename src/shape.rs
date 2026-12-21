@@ -4,7 +4,7 @@
 use crate::context::Profile;
 
 /// Words that end in a full stop of their own.
-const DOTTED: &[&str] = &["etc", "inc", "ltd", "jr", "sr", "vs"];
+const DOTTED: &[&str] = &["etc", "inc", "ltd", "co", "corp", "jr", "sr", "vs"];
 
 /// A one-sentence chat message without its full stop, the way people type them. Longer messages,
 /// questions and lists are left as they are.

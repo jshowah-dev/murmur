@@ -137,11 +137,13 @@ impl History {
     }
 
     /// Stops keeping it, and deletes `file`: turned off, nothing dictated stays on disk. Nothing
-    /// more is written even when the delete fails.
+    /// more is written even when the delete fails. What was saved goes from memory too, or turning
+    /// it on again would save it again.
     pub fn forget(&mut self, file: &Path) -> std::io::Result<()> {
-        self.file = None;
+        if self.file.take().is_some() {
+            self.items.clear();
+        }
         self.cap = RECENT;
-        self.trim();
         let both = [delete(&tmp(file)), delete(file)];
         both.into_iter().collect()
     }
@@ -168,6 +170,8 @@ impl History {
         // never the text: the log is shared in bug reports
         if let Err(e) = self.rewrite() {
             log::warn!("history: {e}");
+            // the file isn't right until a whole write works, so the next dictation tries again
+            self.added = SLACK;
         }
     }
 
@@ -351,6 +355,36 @@ mod tests {
             h.push(e(&i.to_string()));
         }
         assert_eq!(texts(&p).len(), 3);
+    }
+
+    #[test]
+    fn what_was_deleted_stays_deleted_when_it_is_turned_on_again() {
+        let p = file("again");
+        let mut h = History::recent();
+        h.keep(p.clone()).unwrap();
+        h.push(e("private"));
+        h.forget(&p).unwrap();
+        h.push(e("while off"));
+        // off already: what's only in memory was never saved, so there's nothing to delete
+        h.forget(&p).unwrap();
+        h.keep(p.clone()).unwrap();
+        assert_eq!(texts(&p), ["while off"]);
+    }
+
+    #[test]
+    fn a_failed_write_is_made_good_by_the_next_one() {
+        let p = file("dirty");
+        let mut h = History::recent();
+        h.keep(p.clone()).unwrap();
+        h.push(e("one"));
+        // the append and the rewrite both fail
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        h.push(e("two"));
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::write(&p, "{\"t\":1,\"text\":\"ha").unwrap();
+        h.push(e("three"));
+        assert_eq!(texts(&p), ["one", "two", "three"]);
     }
 
     #[test]

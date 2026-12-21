@@ -59,11 +59,30 @@ pub fn opens_with_file(text: &str) -> bool {
     text.split_whitespace().next().is_some_and(|t| is_file(word(t)))
 }
 
-/// True when the first few of `toks` say a file name: "main.rs", "user profile.rs", "main dot rs".
-pub fn says_file(toks: &[String]) -> bool {
-    for (k, t) in toks.iter().take(5).enumerate() {
-        let dotted = k > 0 && t.eq_ignore_ascii_case("dot") && toks.get(k + 1).is_some_and(|e| is_extension(word(e)));
-        if dotted || is_file(word(t)) {
+/// True when `toks` open with a file name: "main.rs", "main dot rs", or one of `names` said in
+/// several words. Anything else in front of a name is the sentence it's in: "the main.rs file".
+pub fn says_file(toks: &[String], names: &[String]) -> bool {
+    let mut toks = toks;
+    while toks.get(1).is_some_and(|t| t.eq_ignore_ascii_case("slash")) {
+        toks = toks.get(2..).unwrap_or_default();
+    }
+    let Some(first) = toks.first() else { return false };
+    if is_file(word(first)) {
+        return true;
+    }
+    if LEADS.contains(&key(first).as_str()) {
+        return false;
+    }
+    let mut said = String::new();
+    for (k, t) in toks.iter().take(8).enumerate() {
+        let dotted = k > 0 && toks[k - 1].eq_ignore_ascii_case("dot") && is_extension(word(t));
+        if dotted && k == 2 {
+            return true;
+        }
+        if !t.eq_ignore_ascii_case("dot") {
+            said.push_str(&key(t));
+        }
+        if (dotted || is_file(word(t))) && names.iter().any(|n| key(n) == said) {
             return true;
         }
         if word(t) != t {
@@ -221,9 +240,12 @@ mod tests {
             assert!(!opens_with_file(not), "{not}");
         }
         let toks = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
-        assert!(says_file(&toks("user profile dot rs needs")));
-        assert!(!says_file(&toks("dot rs")));
-        assert!(!says_file(&toks("okay, main.rs")));
-        assert!(!says_file(&toks("showah.co yesterday.")));
+        let names = ["user_profile.rs".to_string()];
+        for yes in ["main.rs", "main dot rs needs", "src slash main dot rs", "user profile dot rs needs", "user profile.rs."] {
+            assert!(says_file(&toks(yes), &names), "{yes}");
+        }
+        for no in ["dot rs", "okay, main.rs", "showah.co yesterday.", "the main.rs file", "the dot rs", "look at user profile dot rs", "todo list dot rs", "src slash"] {
+            assert!(!says_file(&toks(no), &names), "{no}");
+        }
     }
 }

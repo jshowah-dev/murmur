@@ -138,6 +138,8 @@ impl HistoryApp {
                 egui::ScrollArea::vertical().max_height(MAX_LIST).auto_shrink([false, true]).show(ui, |ui| {
                     let query = self.view.query.trim().to_lowercase();
                     let mut found = 0;
+                    // again, now that "Clear all?" may have been clicked
+                    let empty = self.items.len() == self.view.removed.borrow().len();
                     for (i, (cleaned, raw, at)) in self.items.iter().enumerate().filter(|_| !empty) {
                         let text = if self.view.original { raw } else { cleaned };
                         if self.view.removed.borrow().contains(&i) || (!query.is_empty() && !text.to_lowercase().contains(&query)) { continue; }

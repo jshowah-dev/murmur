@@ -3,8 +3,15 @@ use crate::context::Profile;
 use crate::dictionary::Dictionary;
 use crate::snippets::Snippets;
 
+/// True when `dropped`, said after `prev`, opened a sentence that the next word now has to open.
+/// Only after "p.m." and the like: anywhere else `tidy` sees the sentence end for itself.
+fn passes_capital(prev: Option<&str>, dropped: &str) -> bool {
+    dropped.starts_with(char::is_uppercase) && prev.is_some_and(|p| crate::lists::shortened(p).is_some())
+}
+
 fn strip_fillers(text: &str, fillers: &[String]) -> String {
     let mut out: Vec<String> = Vec::new();
+    let mut opens = false;
     for tok in text.split(' ') {
         let raw: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
         let core = raw.to_ascii_lowercase();
@@ -12,6 +19,7 @@ fn strip_fillers(text: &str, fillers: &[String]) -> String {
         let acronym = raw.len() > 1 && raw.chars().all(|c| c.is_ascii_uppercase());
         let unit = core == "mm" && out.last().is_some_and(|p| p.ends_with(|c: char| c.is_ascii_digit()));
         if !acronym && !unit && fillers.iter().any(|f| f == &core) {
+            opens |= passes_capital(out.last().map(String::as_str), tok);
             // keep the filler's trailing sentence punctuation on the previous token
             if tok.ends_with(['.', '!', '?']) {
                 if let Some(last) = out.last_mut() {
@@ -33,7 +41,8 @@ fn strip_fillers(text: &str, fillers: &[String]) -> String {
             }
             continue;
         }
-        out.push(tok.to_string());
+        out.push(if opens { crate::lists::capitalise(tok, true) } else { tok.to_string() });
+        opens &= tok.is_empty();
     }
     out.join(" ")
 }
@@ -130,12 +139,16 @@ fn sounds_cut_off(frags: &[&str], next: &str, dict: &Dictionary) -> bool {
 
 /// Each stutter goes and the word after it stays, keeping that word's punctuation.
 fn drop_stutters(text: &str, dict: &Dictionary) -> String {
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<std::borrow::Cow<str>> = Vec::new();
     for tok in text.split(' ') {
+        let mut tok = std::borrow::Cow::from(tok);
         let opens = out.iter().rev().skip(1).find(|t| !t.is_empty()).is_none_or(|t| t.ends_with(['.', '!', '?']));
-        if out.last().is_some_and(|prev| stutters(prev, tok, opens, dict)) {
-            out.pop();
-        } else if out.len() >= 2 && sounds_cut_off(&out[out.len() - 2..], tok, dict) {
+        if out.last().is_some_and(|prev| stutters(prev, &tok, opens, dict)) {
+            let cut = out.pop().expect("checked above");
+            if passes_capital(out.last().map(|p| p.as_ref()), &cut) {
+                tok = crate::lists::capitalise(&tok, true).into();
+            }
+        } else if out.len() >= 2 && sounds_cut_off(&[&out[out.len() - 2], &out[out.len() - 1]], &tok, dict) {
             out.truncate(out.len() - 2);
         }
         out.push(tok);
@@ -208,6 +221,9 @@ fn drop_self_corrections(text: &str) -> String {
         match (runs_on, y) {
             (true, Some(y)) if y < tokens.len() && kind(&tokens[i], opens).is_some_and(|k| kind(&tokens[y], false) == Some(k)) => {
                 // stay on i: "Tuesday, no, Wednesday, no, Thursday" goes again
+                if i > 0 && passes_capital(Some(&tokens[i - 1]), &tokens[i]) {
+                    tokens[y] = crate::lists::capitalise(&tokens[y], true);
+                }
                 tokens.drain(i..y);
             }
             _ => i += 1,
@@ -337,8 +353,9 @@ fn lower_first(tok: &str) -> String {
 ///    back into one sentence.
 /// 3. A stray trailing comma at the end of a multi-word dictation becomes a period.
 ///
-/// With `files`, a lowercase file name can open a sentence ("The build broke. main.rs has…").
-fn mend_splits(text: &str, files: bool) -> String {
+/// With `files`, the names on screen in a code app, a lowercase file name can open a sentence ("The
+/// build broke. main.rs has…").
+fn mend_splits(text: &str, files: Option<&[String]>) -> String {
     let mut tokens: Vec<String> = text.split(' ').filter(|t| !t.is_empty()).map(String::from).collect();
     if tokens.len() < 2 {
         return text.to_string();
@@ -346,7 +363,7 @@ fn mend_splits(text: &str, files: bool) -> String {
     // Pass 1: sentence-end mark followed by a lowercase word.
     let mut carried_question = false;
     for i in 0..tokens.len() {
-        let next_lower = tokens.get(i + 1).is_some_and(|n| n.starts_with(char::is_lowercase)) && !(files && crate::code_names::says_file(&tokens[i + 1..]));
+        let next_lower = tokens.get(i + 1).is_some_and(|n| n.starts_with(char::is_lowercase)) && !files.is_some_and(|names| crate::code_names::says_file(&tokens[i + 1..], names));
         if next_lower {
             if let Some(mark) = ends_single_sentence_mark(&tokens[i]) {
                 tokens[i].pop();
@@ -1202,6 +1219,7 @@ fn apply_punctuation(text: &str) -> String {
         })
     };
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut opens = false;
     let mut i = 0;
     while i < tokens.len() {
         if bare(tokens[i]) == "literal" {
@@ -1215,10 +1233,13 @@ fn apply_punctuation(text: &str) -> String {
         if let (Some(prev), Some((n, mark))) = (prev, phrase_at(i)) {
             prev.truncate(prev.trim_end_matches([',', '.', ';', ':', '!', '?']).len());
             prev.push_str(mark);
+            // said, so it ends the sentence even after "p.m"
+            opens = crate::lists::shortened(prev).is_some();
             i += n;
             continue;
         }
-        out.push(tokens[i].to_string());
+        out.push(if opens { crate::lists::capitalise(tokens[i], true) } else { tokens[i].to_string() });
+        opens = false;
         i += 1;
     }
     out.join(" ")
@@ -1236,7 +1257,7 @@ pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg
     // apply_punctuation so an explicit "full stop" keeps its sentence break
     // file names keep their case only where code is written: "node.js is fast" is prose elsewhere
     let files = profile == Profile::Code;
-    let mut s = mend_splits(text, files);
+    let mut s = mend_splits(text, files.then_some(code_names));
     s = strip_fillers(&s, &cfg.fillers);
     if cfg.spoken_commands {
         s = drop_scratched(&s);
@@ -1384,6 +1405,46 @@ mod tests {
             ("Number one, fix it. Number two, main.rs needs a test.", "1. Fix it\n2. main.rs needs a test"),
         ] {
             assert_eq!(super::clean_with_screen(said, &d, &none, &c, Profile::Code, &[], &names), want);
+        }
+    }
+
+    /// Found by the second review, before v0.5.51 went out.
+    #[test]
+    fn a_split_near_a_file_name_is_still_mended() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        let names = crate::code_names::find("src/user_profile.rs src/main.rs config.rs README.md test_main.rs");
+        for (said, want) in [
+            ("Can you look at. the main.rs file?", "Can you look at the main.rs file?"),
+            ("Should we update? the config.rs file.", "Should we update the config.rs file?"),
+            ("I need to. edit user profile dot rs.", "I need to edit user_profile.rs."),
+            ("I need to. read README.md.", "I need to read README.md."),
+            ("We should. test main dot rs.", "We should test main.rs."),
+            ("Open ui.rs. and check it.", "Open ui.rs and check it."),
+            ("Number 1, open ui.rs. Number 2, open db.go.", "1. Open ui.rs\n2. Open db.go"),
+            ("Fix the bug. src slash main dot rs needs a test.", "Fix the bug. src/main.rs needs a test."),
+        ] {
+            assert_eq!(super::clean_with_screen(said, &d, &none, &c, Profile::Code, &[], &names), want);
+        }
+    }
+
+    /// `tidy` leaves "5 p.m. tomorrow" alone, so a dropped word that opened a sentence has to hand
+    /// its capital on.
+    #[test]
+    fn a_sentence_after_a_shortened_word_keeps_its_capital() {
+        let (d, c) = bare_env();
+        let c = Config { self_corrections: true, drop_stutters: true, ..c };
+        let none = Snippets::default();
+        for (said, want) in [
+            ("Let's meet at 5 p.m. Um, can you book the room?", "Let's meet at 5 p.m. Can you book the room?"),
+            ("Bring chairs, cups, etc. Um, uh, let me know.", "Bring chairs, cups, etc. Let me know."),
+            ("I live in the U.S. The the flight is next week.", "I live in the U.S. The flight is next week."),
+            ("We open at 5 p.m. Two, no, three people are coming.", "We open at 5 p.m. Three people are coming."),
+            ("Meet at 5 p.m. full stop let me know.", "Meet at 5 p.m. Let me know."),
+            ("Meet at 5 p.m. um, tomorrow.", "Meet at 5 p.m. tomorrow."),
+            ("Fix bugs, e.g. login crashes.", "Fix bugs, e.g. login crashes."),
+        ] {
+            assert_eq!(clean(said, &d, &none, &c), want);
         }
     }
 

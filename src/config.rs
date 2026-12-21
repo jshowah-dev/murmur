@@ -34,8 +34,8 @@ pub struct Config {
     /// Also log dictated text (DEBUG level). Off by default for privacy.
     pub debug_log: bool,
     /// Shape the text for the app it lands in. Email: a dictated greeting and sign-off get their
-    /// own lines. Chat: a one-sentence message loses its full stop. Code: file names and
-    /// identifiers take the spelling on screen. false = the same output everywhere.
+    /// own lines. Chat: a one-sentence message loses its full stop. Code: file names
+    /// take the spelling on screen. false = the same output everywhere.
     pub format_by_context: bool,
     /// Apps treated as email, compared without regard to case: exe names on Windows, bundle ids
     /// on macOS. Each system ignores the other's, so one list serves both.
