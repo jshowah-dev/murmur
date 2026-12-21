@@ -61,10 +61,17 @@ pub fn apply(text: &str, names: &[String]) -> String {
     if names.is_empty() {
         return text.to_string();
     }
-    let mut spelled: std::collections::HashMap<String, Option<&str>> = std::collections::HashMap::new();
+    let mut spelled: std::collections::HashMap<String, (usize, Option<&str>)> = std::collections::HashMap::new();
     for n in names {
-        // `parse_date` and `parseDate` both on screen: no telling which was meant
-        spelled.entry(key(n)).and_modify(|s| *s = s.filter(|s| s == n)).or_insert(Some(n));
+        // `user_profile.rs` beats `userprofile.rs`: it shows the words that were said. `parse_date`
+        // and `parseDate` both on screen: no telling which was meant
+        let words = parts(n);
+        let best = spelled.entry(key(n)).or_insert((words, Some(n)));
+        if words > best.0 {
+            *best = (words, Some(n));
+        } else if words == best.0 && best.1 != Some(n) {
+            best.1 = None;
+        }
     }
     let toks: Vec<(usize, &str)> = text.split_whitespace().map(|s| (s.as_ptr() as usize - text.as_ptr() as usize, s)).collect();
     let core = |i: usize| toks[i].1.trim_end_matches(|c: char| !c.is_alphanumeric());
@@ -80,7 +87,7 @@ pub fn apply(text: &str, names: &[String]) -> String {
                 break;
             }
             joined.push_str(&key(core(k)));
-            if let Some(Some(name)) = spelled.get(&joined) {
+            if let Some((_, Some(name))) = spelled.get(&joined) {
                 let sure = if is_file(name) { core(k).contains('.') } else { parts(name) >= 3 || kind(i.checked_sub(1)) || kind(Some(k + 1)) };
                 if sure {
                     hit = Some((k, *name));
@@ -135,6 +142,9 @@ mod tests {
     fn two_spellings_on_screen_leave_the_words() {
         let n = names("parse_date parseDate");
         assert_eq!(apply("Fix the parse date function.", &n), "Fix the parse date function.");
+        for screen in ["userprofile.rs Userprofile.rs user_profile.rs", "user_profile.rs Userprofile.rs userprofile.rs"] {
+            assert_eq!(apply("Open user profile.rs", &names(screen)), "Open user_profile.rs", "the one that shows the words");
+        }
     }
 
     #[test]

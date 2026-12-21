@@ -1355,6 +1355,9 @@ mod tests {
             assert_eq!(got.trim_end_matches('.'), "user_profile.rs", "{heard}");
         }
         assert_eq!(super::clean("userprofile.rs", &d, &none, &c, profile), "userprofile.rs", "not on screen");
+        // his second try: the message on screen spelled it two ways, and "User profile.rs" was pasted
+        let names = crate::code_names::find("I've put `user_profile.rs` in this message. Say \"user profile dot rs\". You should get `user_profile.rs`. If you get \"userprofile.rs\", tell me.");
+        assert_eq!(super::clean_with_screen("user profile.rs", &d, &none, &c, profile, &[], &names), "user_profile.rs");
         assert_eq!(clean("userprofile.rs is long. main.rs isn't. Okay, go.", &d, &none, &c), "userprofile.rs is long. main.rs isn't. Okay, go.");
         assert_eq!(clean("Number one, fix it. Number two, main.rs needs a test.", &d, &none, &c), "1. Fix it\n2. main.rs needs a test");
     }
