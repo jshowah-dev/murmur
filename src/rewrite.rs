@@ -307,7 +307,7 @@ pub fn accept(input: &str, output: &str) -> Option<String> {
         return None;
     }
     // the words can all be there with a list run together or its bullets gone
-    let starts = |s: &str| s.lines().map(|l| l.split(' ').next().unwrap_or("").to_string()).filter(|w| w == "-" || w.ends_with('.')).collect::<Vec<_>>();
+    let starts = |s: &str| s.lines().map(|l| l.split(' ').next().unwrap_or("").to_string()).filter(|w| w == "-" || w.strip_suffix('.').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))).collect::<Vec<_>>();
     if input.contains('\n') && (input.lines().count() != normalized.lines().count() || starts(input) != starts(&normalized)) {
         return None;
     }
@@ -446,6 +446,7 @@ mod tests {
         assert_eq!(accept(list, "Two things:\none Check the QA bill\n2. Ship it"), None);
         assert_eq!(accept(list, "Two things:\n1. Check the QA build\n2. Ship it").as_deref(), Some("Two things:\n1. Check the QA build\n2. Ship it"));
         assert_eq!(accept("- Milk\n- Eggs", "Milk\nEggs"), None);
+        assert!(accept("Hi Sarah,\n\nThanks. Let's check the QA bill.", "Hi Sarah,\n\nThanks, let's check the QA build.").is_some(), "\"Thanks.\" isn't a marker");
     }
 
     #[test]

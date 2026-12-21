@@ -44,7 +44,7 @@ pub struct Config {
     pub email_titles: Vec<String>,
     /// Apps treated as chat, named as in `email_apps`.
     pub chat_apps: Vec<String>,
-    /// Window-title fragments treated as chat, in browsers only.
+    /// Sites treated as chat when a browser tab's title names them on their own: "general - Acme - Slack".
     pub chat_titles: Vec<String>,
     /// Editors and terminals, named as in `email_apps`.
     pub code_apps: Vec<String>,
@@ -153,6 +153,7 @@ const CHAT_APPS: &[&str] = &[
     "com.tdesktop.Telegram",
     "org.whispersystems.signal-desktop",
 ];
+const T3_CODE: &str = "com.t3tools.t3code";
 const CODE_APPS: &[&str] = &[
     "Code.exe",
     "Cursor.exe",
@@ -173,7 +174,7 @@ const CODE_APPS: &[&str] = &[
     "com.jetbrains.pycharm",
     "com.jetbrains.rustrover",
     "com.sublimetext.4",
-    "com.t3tools.t3code",
+    T3_CODE,
     "com.apple.Terminal",
     "com.googlecode.iterm2",
     "com.mitchellh.ghostty",
@@ -480,11 +481,20 @@ impl Config {
         let path = dir.join("config.toml");
         if path.exists() {
             let text = std::fs::read_to_string(&path).context("read config.toml")?;
-            Ok(toml::from_str(&text).context("parse config.toml")?)
+            let mut c: Config = toml::from_str(&text).context("parse config.toml")?;
+            c.upgrade_code_apps();
+            Ok(c)
         } else {
             let c = Config::default();
             std::fs::write(&path, toml::to_string_pretty(&c)?).context("write config.toml")?;
             Ok(c)
+        }
+    }
+
+    /// A first run of v0.5.48 wrote its `code_apps` into config.toml, before T3 Code was one.
+    fn upgrade_code_apps(&mut self) {
+        if self.code_apps.iter().eq(CODE_APPS.iter().filter(|a| **a != T3_CODE)) {
+            self.code_apps = Config::default().code_apps;
         }
     }
 
@@ -594,6 +604,17 @@ mod tests {
         assert_eq!(set_email_apps_lines(one_line, &apps), "email_apps = [\n    \"a.exe\",\n    \"com.b\",\n]\nthreads = 8\n");
         let written = set_email_apps_lines(&toml::to_string_pretty(&Config::default()).unwrap(), &apps);
         assert_eq!(toml::from_str::<Config>(&written).unwrap().email_apps, apps, "still parses");
+    }
+
+    #[test]
+    fn t3_code_is_added_only_to_an_unchanged_list() {
+        let mut c = Config::default();
+        c.code_apps.retain(|a| a != T3_CODE);
+        c.upgrade_code_apps();
+        assert_eq!(c.code_apps, Config::default().code_apps);
+        c.code_apps = vec!["mine".into()];
+        c.upgrade_code_apps();
+        assert_eq!(c.code_apps, ["mine"]);
     }
 
     #[test]

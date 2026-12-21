@@ -16,7 +16,7 @@ pub enum Profile {
     Email,
     /// Slack, Messages and the like: a one-sentence message loses its full stop.
     Chat,
-    /// Editors and terminals: names on screen are spelled as the code spells them.
+    /// Editors and terminals: file names are spelled as the text on screen spells them.
     Code,
 }
 
@@ -59,6 +59,19 @@ fn is_browser(exe: &str) -> bool {
     BROWSERS.contains(&exe.to_lowercase().as_str())
 }
 
+/// True when `site` is one of the parts of a tab's title ("general - Acme - Slack"), not a word in
+/// a page's name ("fix slack webhook · GitHub"). Both in lower case, or `title` empty.
+fn names_site(title: &str, site: &str) -> bool {
+    let site = site.trim().to_lowercase();
+    // "(3) WhatsApp" has the unread count, "Telegram Web" the edition
+    let part = |p: &str| {
+        let p = p.trim();
+        let p = p.strip_prefix('(').and_then(|p| p.split_once(')')).map_or(p, |(_, rest)| rest.trim());
+        p.strip_suffix(" web").unwrap_or(p) == site
+    };
+    !site.is_empty() && title.split(['|', '—', '–', '·']).flat_map(|p| p.split(" - ")).any(part)
+}
+
 pub fn classify(exe: &str, title: &str, cfg: &Config) -> Profile {
     let exe = exe.to_lowercase();
     if exe.is_empty() {
@@ -69,7 +82,7 @@ pub fn classify(exe: &str, title: &str, cfg: &Config) -> Profile {
     let titled = |titles: &[String]| titles.iter().any(|t| !t.is_empty() && title.contains(&t.to_lowercase()));
     if app(&cfg.email_apps) || titled(&cfg.email_titles) {
         Profile::Email
-    } else if app(&cfg.chat_apps) || titled(&cfg.chat_titles) {
+    } else if app(&cfg.chat_apps) || cfg.chat_titles.iter().any(|t| names_site(&title, t)) {
         Profile::Chat
     } else if app(&cfg.code_apps) {
         Profile::Code
@@ -283,6 +296,12 @@ mod tests {
             assert_eq!(classify(exe, "", &c), Profile::Code, "{exe}");
         }
         assert_eq!(classify("com.google.Chrome", "general (Channel) - Acme - Slack", &c), Profile::Chat);
+        for title in ["(3) WhatsApp", "Telegram Web", "Discord | #general | Acme", "Chat | Sam Lee | Microsoft Teams - Google Chrome", "Sam Lee | Messenger"] {
+            assert_eq!(classify("chrome.exe", title, &c), Profile::Chat, "{title}");
+        }
+        for title in ["Shoot the messenger - Wikipedia", "PR #42: fix slack webhook · GitHub", "Telegram Bot API documentation", "Discordance in music theory"] {
+            assert_eq!(classify("com.google.Chrome", title, &c), Profile::Plain, "{title}");
+        }
         assert_eq!(classify("com.apple.TextEdit", "Slack notes.txt", &c), Profile::Plain);
         assert_eq!(classify("chrome.exe", "Slack digest - Gmail", &c), Profile::Email, "email wins");
     }

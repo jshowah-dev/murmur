@@ -561,7 +561,7 @@ pub fn main() -> Result<()> {
                                     preview_tx = next.live_preview.then(|| start_preview(&next, &dict, caption_tx.clone()));
                                 }
                                 if cfg.keep_history != next.keep_history {
-                                    let done = if next.keep_history { history.keep(history::path()) } else { history.forget() };
+                                    let done = if next.keep_history { history.keep(history::path()) } else { history.forget(&history::path()) };
                                     if let Err(e) = done {
                                         log::error!("history: {e}");
                                         tray.notify("Murmur", if next.keep_history { "Couldn’t save History." } else { "Couldn’t delete the saved History. Remove history.jsonl from the config folder." });

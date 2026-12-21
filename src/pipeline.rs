@@ -51,7 +51,7 @@ fn audio_after_release(queued: Duration) -> usize {
     queued.min(crate::app::RELEASE_TAIL).as_millis() as usize * 16
 }
 
-/// What the field dictated into has on it: names, and the file names and identifiers code spells.
+/// What the field dictated into has on it: people's and product names, and file names.
 #[derive(Default)]
 struct Screen {
     names: Vec<String>,
@@ -78,8 +78,6 @@ struct State {
     preview: Option<Sender<PreviewCmd>>,
     /// Names being read from the field dictated into, started as the key goes down.
     screen: Option<JoinHandle<Screen>>,
-    /// Where a chat message was left without its full stop, and the letter it ends on.
-    unstopped: Option<(isize, char)>,
 }
 
 impl State {
@@ -180,9 +178,15 @@ impl State {
                 let profile = if cfg.format_by_context { context::detect(&cfg) } else { Profile::Plain };
                 let before = crate::caret::char_before();
                 // An app's first Accessibility query can come back empty while it builds its tree
-                // (Outlook, 2026-11-20: 0 names at key-down, 24 once asked again), so ask again.
+                // (Outlook, 2026-11-20: 0 names at key-down, 24 once asked again), so ask again. A code
+                // app is always asked again: an agent may have written the name while you spoke.
                 let screen = screen.map(|h| h.join().unwrap_or_default()).map(|w| {
-                    if w.names.is_empty() { read_screen() } else { w }
+                    if w.names.is_empty() || profile == Profile::Code {
+                        let now = read_screen();
+                        Screen { names: if now.names.is_empty() { w.names } else { now.names }, code: if now.code.is_empty() { w.code } else { now.code } }
+                    } else {
+                        w
+                    }
                 });
                 (profile, before, screen.unwrap_or_default())
             })
@@ -227,7 +231,7 @@ impl State {
             let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject: None, at: SystemTime::now() }));
             return;
         }
-        let cleaned = crate::rewrite::rewrite(&self.cfg, &cleaned).map(|t| shape::apply(&t, profile, &screen.code)).unwrap_or(cleaned);
+        let cleaned = crate::rewrite::rewrite(&self.cfg, &cleaned).map(|t| shape::after_rewrite(&cleaned, &t, profile)).unwrap_or(cleaned);
         let cleaned_at = Instant::now();
         if self.cfg.keep_corpus {
             murmur_lib::corpus::dictated(&raw, &cleaned, profile);
@@ -238,11 +242,7 @@ impl State {
             return;
         }
         // paste falls back to typing the text in, so an error here is only logged
-        let dropped = self.unstopped.take().filter(|(t, _)| *t == target && profile == Profile::Chat).map(|(_, c)| c);
-        let pasted = shape::resume(before, dropped, cleanup::spaced_after(before, &cleaned));
-        if profile == Profile::Chat && !cleaned.contains('\n') {
-            self.unstopped = cleaned.chars().last().filter(|c| c.is_alphanumeric()).map(|c| (target, c));
-        }
+        let pasted = cleanup::spaced_after(before, &cleaned);
         let inject = inject::paste(&pasted, target).map_err(|e| log::error!("paste: {e:#}")).ok();
         let ms = |a: Instant, b: Instant| b.duration_since(a).as_millis();
         log::info!(
@@ -317,7 +317,7 @@ pub fn spawn(
     thread::Builder::new()
         .name("pipeline".into())
         .spawn(move || {
-            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: Dictation::default(), recording: false, last_used: Instant::now(), preview, screen: None, unstopped: None };
+            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: Dictation::default(), recording: false, last_used: Instant::now(), preview, screen: None };
             // Spec § Error handling: a panic is logged and the loop restarts; the tray survives.
             loop {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut st, &rx)));

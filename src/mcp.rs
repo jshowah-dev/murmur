@@ -216,6 +216,10 @@ fn serve(input: impl BufRead, mut output: impl Write, history: impl Fn() -> Resu
 
 /// Read again for each call, so a setting or a deletion takes effect at once.
 fn saved() -> Result<Vec<Saved>, String> {
+    // read only: load_or_create would write a config.toml when there is none
+    if !crate::config::config_dir().join("config.toml").exists() {
+        return Err(NOT_KEPT.into());
+    }
     let cfg = Config::load_or_create().map_err(|e| format!("Murmur couldn't read its settings: {e:#}"))?;
     if !cfg.keep_history {
         return Err(NOT_KEPT.into());

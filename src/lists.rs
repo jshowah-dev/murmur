@@ -1,7 +1,7 @@
 //! Spoken lists: "Number one, … Number two, …" becomes a numbered list and "Bullet, … Bullet, …" a
-//! bulleted one, as does a named list of short items ("Shopping list, milk, eggs, and bread").
-//! Runs on tidied text, before snippet placeholders are restored. Prose is left alone unless it
-//! counts from one in order, with a pause or a capital where the speech model puts one.
+//! bulleted one. Runs on tidied text, before snippet placeholders are restored. Prose is left alone
+//! unless it counts from one in order, each count opening a clause. Commas alone never make a list:
+//! "Task list, as of today, according to Sam, is outdated." (removed 2026-12-21).
 
 #[derive(Clone, Copy, PartialEq)]
 enum Cue {
@@ -15,13 +15,10 @@ enum Cue {
 
 const NUMBERS: &[&str] = &["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
 
-/// What a list can be called for its commas alone to make it one.
-const NAMED: &[&str] = &["shopping", "grocery", "packing", "to do", "todo", "to-do", "task", "reading", "guest", "wish"];
-
-/// Openers of a sentence that only mentions the list: "Shopping list. We need milk, eggs, bread."
-const NOT_AN_ITEM: &[&str] = &["i", "we", "you", "it", "he", "she", "they", "there", "that", "this", "is", "i'm", "we're", "it's", "please"];
-
-const ITEM_MAX_WORDS: usize = 6;
+/// A full stop after these never ends a sentence.
+const TITLES: &[&str] = &["mr", "mrs", "ms", "dr", "prof", "st", "vs", "eg", "ie", "e.g", "i.e"];
+/// After these, or initials like "p.m.", it does when a capital follows.
+const SHORTENED: &[&str] = &["etc", "inc", "ltd", "co", "corp", "jr", "sr"];
 
 struct Token<'a> {
     at: usize,
@@ -59,6 +56,11 @@ fn is_number(tok: &str, n: usize) -> bool {
     b == n.to_string() || NUMBERS.get(n - 1).is_some_and(|w| *w == b)
 }
 
+/// A word that leads into the next item, however it's punctuated: "Finally, number 2".
+fn joins(tok: &str) -> bool {
+    matches!(bare(tok).as_str(), "and" | "then" | "finally")
+}
+
 /// How many words the cue for item `n` takes at `i`, if it's there.
 fn cue_at(toks: &[Token], i: usize, cue: Cue, n: usize) -> Option<usize> {
     let word = |k: usize, w: &str| toks.get(k).is_some_and(|t| t.s.eq_ignore_ascii_case(w));
@@ -71,33 +73,51 @@ fn cue_at(toks: &[Token], i: usize, cue: Cue, n: usize) -> Option<usize> {
             (bare(toks.get(k)?.s) == "bullet").then_some(k - i + 1 + usize::from(point))?
         }
     };
-    // said without a pause, the model still writes "Number 1 Buy Milk Number 2 Call Sam"
-    let titled = cue != Cue::Bare && capital(toks[i].s);
-    let joined = n > 1 && i > 0 && matches!(bare(toks[i - 1].s).as_str(), "and" | "then" | "finally");
+    let joined = n > 1 && i > 0 && joins(toks[i - 1].s);
     let paused = toks[i + len - 1].s.ends_with([',', '.', ':', ';']);
-    let next = toks.get(i + len)?;
-    ((toks[i].opens || titled || joined) && (paused || (titled && capital(next.s)))).then_some(len)
+    let next = toks.get(i + len..)?;
+    if next.is_empty() {
+        return None;
+    }
+    // said without a pause, the model still writes "Number 1 Buy Milk Number 2 Call Sam". One
+    // capital isn't enough: "Number 1 Priority is speed."
+    let titled = cue != Cue::Bare && capital(toks[i].s) && capital(next[0].s) && next.iter().take(3).filter(|t| capital(t.s)).count() > 1;
+    ((paused && (toks[i].opens || joined)) || (!paused && titled)).then_some(len)
 }
 
 fn has_words(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
 }
 
-fn ends_sentence(tok: &str) -> bool {
-    tok.ends_with(['.', '!', '?'])
+/// "p.m", "u.s", "ph.d": the full stop after it is its own.
+pub fn initials(stem: &str) -> bool {
+    stem.contains('.') && stem.split('.').all(|p| (1..=2).contains(&p.len()) && p.chars().all(char::is_alphabetic))
+}
+
+/// The word before a full stop, when the full stop is part of it: "Dr.", "etc.", "p.m."
+pub fn shortened(tok: &str) -> Option<String> {
+    let stem = tok.strip_suffix('.')?.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    (initials(&stem) || TITLES.contains(&stem.as_str()) || SHORTENED.contains(&stem.as_str())).then_some(stem)
+}
+
+fn ends_sentence(tok: &str, next: Option<&str>) -> bool {
+    match shortened(tok) {
+        Some(stem) => next.is_none_or(|n| !TITLES.contains(&stem.as_str()) && capital(n)),
+        None => tok.ends_with(['.', '!', '?']),
+    }
 }
 
 /// More than one sentence: a mark that ends one, with more after it.
 fn several_sentences(s: &str) -> bool {
     let toks: Vec<&str> = s.split_whitespace().collect();
-    toks.iter().rev().skip(1).any(|t| ends_sentence(t))
+    toks.windows(2).any(|w| ends_sentence(w[0], Some(w[1])))
 }
 
 /// The words between two cues, without the "and" that led into the next one.
 fn before_cue(s: &str) -> &str {
     let mut s = s.trim();
     while let Some((head, last)) = s.rsplit_once(char::is_whitespace) {
-        if !matches!(last.to_lowercase().as_str(), "and" | "then" | "finally") {
+        if !joins(last) {
             break;
         }
         s = head.trim_end();
@@ -105,8 +125,8 @@ fn before_cue(s: &str) -> &str {
     s
 }
 
-fn capitalise(s: &str) -> String {
-    if crate::code_names::opens_with_file(s) {
+fn capitalise(s: &str, files: bool) -> String {
+    if files && crate::code_names::opens_with_file(s) {
         return s.to_string();
     }
     let mut chars = s.chars();
@@ -114,16 +134,17 @@ fn capitalise(s: &str) -> String {
 }
 
 /// One item on one line. A single sentence loses its full stop; several keep theirs.
-fn item(s: &str) -> String {
+fn item(s: &str, files: bool) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let s = s.trim_end_matches([',', ';', ' ']);
-    let s = if several_sentences(s) || s.ends_with("..") { s } else { s.strip_suffix('.').unwrap_or(s) };
-    capitalise(s)
+    let s = if several_sentences(s) || s.ends_with("..") || s.split_whitespace().next_back().is_some_and(|t| shortened(t).is_some()) { s } else { s.strip_suffix('.').unwrap_or(s) };
+    capitalise(s, files)
 }
 
 /// `text` split after its first sentence.
 fn first_sentence(text: &str) -> (&str, &str) {
-    let end = tokens(text).iter().find(|t| ends_sentence(t.s)).map_or(text.len(), |t| t.at + t.s.len());
+    let toks = tokens(text);
+    let end = (0..toks.len()).find(|&i| ends_sentence(toks[i].s, toks.get(i + 1).map(|t| t.s))).map_or(text.len(), |i| toks[i].at + toks[i].s.len());
     text.split_at(end)
 }
 
@@ -145,7 +166,7 @@ fn assemble(before: &str, items: &[String], numbered: bool, after: &str, rest: &
     format!("{}{}{gap}{after}{rest}", intro(before), lines.join("\n"))
 }
 
-fn cued(text: &str, toks: &[Token], cue: Cue) -> Option<String> {
+fn cued(text: &str, toks: &[Token], cue: Cue, files: bool) -> Option<String> {
     let mut marks: Vec<Mark> = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -168,51 +189,28 @@ fn cued(text: &str, toks: &[Token], cue: Cue) -> Option<String> {
     let (body, rest) = tail.split_at(tail.find('\n').unwrap_or(tail.len()));
     let (last, after) = if said.iter().any(|s| several_sentences(s)) { (body, "") } else { first_sentence(body) };
     said.push(last);
-    if !said.iter().all(|s| has_words(s)) {
+    // an item is one line: a paragraph inside one means this isn't a list
+    if !said.iter().all(|s| has_words(s) && !s.trim().contains('\n')) {
         return None;
     }
-    let items: Vec<String> = said.into_iter().map(item).collect();
+    let items: Vec<String> = said.into_iter().map(|s| item(s, files)).collect();
     Some(assemble(&text[..marks[0].from], &items, cue != Cue::Bullet, after, rest))
 }
 
-/// "Shopping list, milk, eggs, and bread." at the start of a dictation.
-fn named(text: &str, toks: &[Token]) -> Option<String> {
-    let k = toks.iter().take(4).position(|t| bare(t.s) == "list")?;
-    let head = &toks[k];
-    let name = toks[..k].iter().map(|t| t.s.to_lowercase()).collect::<Vec<_>>().join(" ");
-    let name = name.strip_prefix("my ").unwrap_or(&name);
-    if !NAMED.contains(&name) || !head.s.ends_with([',', '.', ':']) {
-        return None;
-    }
-    let end = head.at + head.s.len();
-    let body = text[end..].trim_start_matches(' ');
-    let (body, rest) = body.split_at(body.find('\n').unwrap_or(body.len()));
-    let (body, after) = first_sentence(body);
-    let mut said: Vec<&str> = body.split(',').map(str::trim).collect();
-    if let Some(last) = said.last_mut() {
-        *last = last.strip_prefix("and ").unwrap_or(last);
-    }
-    let short = |s: &&str| has_words(s) && s.split_whitespace().count() <= ITEM_MAX_WORDS;
-    let prose = said.first().and_then(|s| s.split_whitespace().next()).is_some_and(|w| NOT_AN_ITEM.contains(&bare(w).as_str()));
-    if said.len() < 3 || prose || !said.iter().all(short) {
-        return None;
-    }
-    let items: Vec<String> = said.into_iter().map(item).collect();
-    Some(assemble(&text[..end], &items, false, after, rest))
-}
-
-pub fn format(text: &str) -> String {
+/// `files`: an item may open with a lowercase file name.
+pub fn format(text: &str, files: bool) -> String {
     let toks = tokens(text);
     [Cue::Counted("number"), Cue::Counted("step"), Cue::Bullet, Cue::Bare]
         .into_iter()
-        .find_map(|cue| cued(text, &toks, cue))
-        .or_else(|| named(text, &toks))
+        .find_map(|cue| cued(text, &toks, cue, files))
         .unwrap_or_else(|| text.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format;
+    fn format(text: &str) -> String {
+        super::format(text, false)
+    }
 
     fn unchanged(text: &str) {
         assert_eq!(format(text), text);
@@ -252,11 +250,34 @@ mod tests {
     }
 
     #[test]
-    fn a_named_list_needs_only_its_commas() {
-        assert_eq!(format("Shopping list, milk, eggs, coffee, bananas, and washing up liquid."), "Shopping list:\n- Milk\n- Eggs\n- Coffee\n- Bananas\n- Washing up liquid");
-        unchanged("Shopping list. We need milk, eggs, and coffee.");
-        unchanged("Skills list, connectors, and startup size.");
-        unchanged("Here's the radius prayer list so far.");
+    fn commas_alone_are_not_a_list() {
+        unchanged("Shopping list, milk, eggs, coffee, and bread.");
+        unchanged("Task list, as of today, according to Sam, is outdated.");
+    }
+
+    #[test]
+    fn a_shortened_word_does_not_end_the_item() {
+        for (said, want) in [
+            ("Number 1, review the doc. Number 2, call Dr. Smith about the contract.", "1. Review the doc\n2. Call Dr. Smith about the contract"),
+            ("Number 1, check the logs. Number 2, compare iOS vs. Android performance.", "1. Check the logs\n2. Compare iOS vs. Android performance"),
+            ("Number 1, check the logs. Number 2, fix bugs, e.g. login crashes.", "1. Check the logs\n2. Fix bugs, e.g. login crashes"),
+            ("Number 1, bring chairs, cups, etc. Number 2, bring tables.", "1. Bring chairs, cups, etc.\n2. Bring tables"),
+            ("Number 1, meet at 5 p.m. Number 2, go home.", "1. Meet at 5 p.m.\n2. Go home"),
+            ("Number 1, go home. Number 2, meet at 5 p.m. Let me know.", "1. Go home\n2. Meet at 5 p.m.\n\nLet me know."),
+            ("Number 1, call Acme Inc. Number 2, call Beta Ltd.", "1. Call Acme Inc.\n2. Call Beta Ltd."),
+        ] {
+            assert_eq!(format(said), want);
+        }
+    }
+
+    #[test]
+    fn a_count_inside_a_sentence_is_not_an_item() {
+        unchanged("Step 1. It took all morning. Later that day we looked at Step 2. That one was easy.");
+        unchanged("Step 1, as I mentioned, is done. We still need to finish Step 2, though.");
+        unchanged("Number 1, I think we should wait. Also check Number 2, Jeff.");
+        unchanged("Number 1 Priority is speed. Number 2 Priority is cost.");
+        unchanged("Step 1. Do this.\n\nBy the way, remember.\n\nStep 2. Do that.");
+        assert_eq!(format("Number 1, check the build. Finally, number 2, ship it."), "1. Check the build\n2. Ship it");
     }
 
     #[test]

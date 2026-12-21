@@ -1,5 +1,5 @@
-//! Shaping for the chat and code profiles, applied to the finished text and again after the AI
-//! rewrite, which can put back what these take out.
+//! Shaping for the chat and code profiles. The AI rewrite can put back what it takes out, so
+//! `after_rewrite` looks again.
 
 use crate::context::Profile;
 
@@ -16,18 +16,21 @@ fn casual(text: &str) -> &str {
     if dotted || !one_sentence { text } else { short }
 }
 
-/// `text` led by the full stop the previous dictation gave up, when this one carries on the same
-/// chat message: "Sounds good" then "See you at 3" reads "Sounds good. See you at 3".
-pub fn resume(before: Option<char>, dropped: Option<char>, text: String) -> String {
-    let carries_on = dropped.is_some() && before == dropped && text.trim_start().starts_with(char::is_alphanumeric);
-    if carries_on { format!(". {}", text.trim_start()) } else { text }
-}
-
 pub fn apply(text: &str, profile: Profile, code_names: &[String]) -> String {
     match profile {
         Profile::Chat => casual(text).to_string(),
         Profile::Code => crate::code_names::apply(text, code_names),
         Profile::Email | Profile::Plain => text.to_string(),
+    }
+}
+
+/// `text`, the AI's version of `before`, with the shaping it undid. Measured against `before`, so
+/// a snippet that ends in a full stop or holds a file name stays as saved.
+pub fn after_rewrite(before: &str, text: &str, profile: Profile) -> String {
+    match profile {
+        Profile::Chat if !before.ends_with('.') => casual(text).to_string(),
+        Profile::Code => crate::code_names::apply(text, &crate::code_names::find(before)),
+        _ => text.to_string(),
     }
 }
 
@@ -44,10 +47,10 @@ mod tests {
     }
 
     #[test]
-    fn a_second_dictation_gives_the_full_stop_back() {
-        assert_eq!(resume(Some('d'), Some('d'), " See you at 3".into()), ". See you at 3");
-        assert_eq!(resume(None, Some('d'), "See you at 3".into()), "See you at 3", "the message was sent");
-        assert_eq!(resume(Some('d'), None, "see you".into()), "see you", "nothing was dropped");
-        assert_eq!(resume(Some('x'), Some('d'), "See you".into()), "See you", "something was typed after it");
+    fn the_ai_rewrite_cannot_undo_the_shaping_or_touch_a_snippet() {
+        assert_eq!(after_rewrite("Check the QA bill", "Check the QA build.", Profile::Chat), "Check the QA build");
+        assert_eq!(after_rewrite("Check the QA bill Sent from Murmur.", "Check the QA build Sent from Murmur.", Profile::Chat), "Check the QA build Sent from Murmur.");
+        assert_eq!(after_rewrite("cleanup.rs needs a QA bill.", "Cleanup.rs needs a QA build.", Profile::Code), "cleanup.rs needs a QA build.");
+        assert_eq!(after_rewrite("The QA bill.", "The QA build.", Profile::Plain), "The QA build.");
     }
 }

@@ -308,7 +308,7 @@ fn ends_single_sentence_mark(tok: &str) -> Option<char> {
             return None;
         }
         let stem = tok.trim_end_matches('.').to_ascii_lowercase();
-        if ABBREVS.contains(&stem.as_str()) {
+        if ABBREVS.contains(&stem.as_str()) || crate::lists::initials(&stem) {
             return None;
         }
     }
@@ -336,7 +336,9 @@ fn lower_first(tok: &str) -> String {
 ///    ("...for now. As step one,", "...daylight is coming. With hope as you make this journey,"): join it
 ///    back into one sentence.
 /// 3. A stray trailing comma at the end of a multi-word dictation becomes a period.
-fn mend_splits(text: &str) -> String {
+///
+/// With `files`, a lowercase file name can open a sentence ("The build broke. main.rs has…").
+fn mend_splits(text: &str, files: bool) -> String {
     let mut tokens: Vec<String> = text.split(' ').filter(|t| !t.is_empty()).map(String::from).collect();
     if tokens.len() < 2 {
         return text.to_string();
@@ -344,7 +346,7 @@ fn mend_splits(text: &str) -> String {
     // Pass 1: sentence-end mark followed by a lowercase word.
     let mut carried_question = false;
     for i in 0..tokens.len() {
-        let next_lower = tokens.get(i + 1).is_some_and(|n| n.starts_with(char::is_lowercase) && !crate::code_names::opens_with_file(n));
+        let next_lower = tokens.get(i + 1).is_some_and(|n| n.starts_with(char::is_lowercase)) && !(files && crate::code_names::says_file(&tokens[i + 1..]));
         if next_lower {
             if let Some(mark) = ends_single_sentence_mark(&tokens[i]) {
                 tokens[i].pop();
@@ -489,7 +491,7 @@ fn apply_commands(text: &str) -> String {
     result
 }
 
-fn tidy(text: &str) -> String {
+fn tidy(text: &str, files: bool) -> String {
     // collapse runs of spaces, drop space before punctuation, capitalise sentence starts
     let mut s = text.split(' ').filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
     for p in [",", ".", "!", "?", ";", ":"] {
@@ -508,7 +510,9 @@ fn tidy(text: &str) -> String {
             out.push(' ');
         }
         if cap && ch.is_alphabetic() {
-            if crate::code_names::opens_with_file(&s[i..]) {
+            // the model wrote it lowercase after "p.m." or "e.g.", whose full stop is their own
+            let runs_on = !out.ends_with('\n') && out.split_whitespace().next_back().is_some_and(|t| crate::lists::shortened(t).is_some());
+            if runs_on || (files && crate::code_names::opens_with_file(&s[i..])) {
                 out.push(ch);
             } else {
                 out.extend(ch.to_uppercase());
@@ -1225,12 +1229,14 @@ pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, p
 }
 
 /// Borrow this recording's screen names without copying the user's entire dictionary.
-/// `code_names` are the file names and identifiers on screen, for `Profile::Code`.
+/// `code_names` are the file names on screen, for `Profile::Code`.
 pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, profile: Profile, screen: &[String], code_names: &[String]) -> String {
     // before strip_fillers, so a sentence-opening filler ("I think. Uh set a reminder.") doesn't
     // leave a lowercase word after "." that looks like a mid-sentence split, and before
     // apply_punctuation so an explicit "full stop" keeps its sentence break
-    let mut s = mend_splits(text);
+    // file names keep their case only where code is written: "node.js is fast" is prose elsewhere
+    let files = profile == Profile::Code;
+    let mut s = mend_splits(text, files);
     s = strip_fillers(&s, &cfg.fillers);
     if cfg.spoken_commands {
         s = drop_scratched(&s);
@@ -1259,7 +1265,7 @@ pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg
     if cfg.spoken_commands {
         s = apply_commands(&s);
     }
-    let s = mark_questions(&tidy(&s));
+    let s = mark_questions(&tidy(&s, files));
     // trim spaces only: a leading/trailing "new line" command is deliberate
     let s = s.trim_matches(' ');
     // before the snippets come back, so their text is never reshaped or read as a name
@@ -1268,7 +1274,7 @@ pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg
         _ => s.to_string(),
     };
     // after the email's sign-off has its own lines, so it isn't part of the last item
-    let s = if cfg.spoken_lists { crate::lists::format(&s) } else { s };
+    let s = if cfg.spoken_lists { crate::lists::format(&s, files) } else { s };
     let s = crate::shape::apply(&s, profile, code_names);
     crate::snippets::restore(&s, &expansions)
 }
@@ -1339,7 +1345,7 @@ mod tests {
         let names = crate::code_names::find("src/TodoList.tsx  small_numbers_as_digits");
         assert_eq!(
             super::clean_with_screen("Open to do list dot tsx and turn on small numbers as digits.", &d, &none, &c, Profile::Code, &[], &names),
-            "Open TodoList.tsx and turn on small_numbers_as_digits."
+            "Open TodoList.tsx and turn on small numbers as digits."
         );
     }
 
@@ -1358,8 +1364,37 @@ mod tests {
         // his second try: the message on screen spelled it two ways, and "User profile.rs" was pasted
         let names = crate::code_names::find("I've put `user_profile.rs` in this message. Say \"user profile dot rs\". You should get `user_profile.rs`. If you get \"userprofile.rs\", tell me.");
         assert_eq!(super::clean_with_screen("user profile.rs", &d, &none, &c, profile, &[], &names), "user_profile.rs");
-        assert_eq!(clean("userprofile.rs is long. main.rs isn't. Okay, go.", &d, &none, &c), "userprofile.rs is long. main.rs isn't. Okay, go.");
-        assert_eq!(clean("Number one, fix it. Number two, main.rs needs a test.", &d, &none, &c), "1. Fix it\n2. main.rs needs a test");
+    }
+
+    /// Found by review before v0.5.50 went out; each came out wrong in v0.5.49.
+    #[test]
+    fn files_and_prose_in_a_code_app() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        let names = crate::code_names::find("let one_at_a_time = is_empty(); src/user_profile.rs src/main.rs OpenInEditor");
+        for (said, want) in [
+            ("Let's fix them one at a time.", "Let's fix them one at a time."),
+            ("This field is empty.", "This field is empty."),
+            ("I want to open in editor.", "I want to open in editor."),
+            ("Edit src slash user profile dot rs.", "Edit src/user_profile.rs."),
+            ("Check (user profile dot rs) next.", "Check (user_profile.rs) next."),
+            ("Fix the bug. main dot rs needs a test.", "Fix the bug. main.rs needs a test."),
+            ("Fix the bug. user profile dot rs needs a test.", "Fix the bug. user_profile.rs needs a test."),
+            ("userprofile.rs is long. main.rs isn't. Okay, go.", "user_profile.rs is long. main.rs isn't. Okay, go."),
+            ("Number one, fix it. Number two, main.rs needs a test.", "1. Fix it\n2. main.rs needs a test"),
+        ] {
+            assert_eq!(super::clean_with_screen(said, &d, &none, &c, Profile::Code, &[], &names), want);
+        }
+    }
+
+    #[test]
+    fn outside_code_apps_a_dotted_word_is_a_word() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        assert_eq!(clean("node dot js is fast.", &d, &none, &c), "Node.js is fast.");
+        assert_eq!(clean("Number 1, fix login. Number 2, meet at 5 p.m. today.", &d, &none, &c), "1. Fix login\n2. Meet at 5 p.m. today");
+        assert_eq!(clean("Fix bugs, e.g. login crashes. no. thanks.", &d, &none, &c), "Fix bugs, e.g. login crashes no. Thanks.");
+        assert_eq!(clean("I went to. showah.co yesterday.", &d, &none, &c), "I went to showah.co yesterday.");
     }
 
     #[test]

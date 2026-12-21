@@ -10,8 +10,8 @@ Offline push-to-talk dictation for Windows and macOS. Hold a key, speak, let go 
 - **Push-to-talk** — hold Right Ctrl (Right Option on a Mac; configurable), speak, release. Works in any app that accepts typing.
 - **Hands-free** — double-tap the key to keep recording without holding it. Tap again to finish, Esc to cancel. Stops on its own after 5 minutes.
 - **Spoken commands** — say "new line" or "new paragraph", or punctuation: "comma", "semicolon", "full stop", "question mark", "exclamation point". Punctuation is automatic too; say it only to force a mark. "Add a comma" and "literal comma" keep the word.
-- **Spoken lists** — say "number one … number two …", "bullet point …" or "shopping list, eggs, milk, bread" and get one item per line.
-- **Fits the app** — lays out emails, drops the final full stop from a one-line chat message, and spells file and function names the way your editor shows them.
+- **Spoken lists** — say "number one … number two …", or "bullet point …" and get one item per line.
+- **Fits the app** — lays out emails, drops the final full stop from a one-line chat message, and spells file names the way the text on screen does.
 - **Filler removal** — drops "um", "uh", "er" and friends.
 - **Custom dictionary** — teach it names and jargon, with phonetic matching for near-misses.
 - **Fix last** — hold Shift with the key to edit the last dictation; Murmur learns your corrections into the dictionary.
@@ -172,9 +172,9 @@ Limits: the greeting and sign-off are recognised from the punctuation the speech
 
 ### Chat and code formatting
 
-In a chat app, a one-sentence message loses its final full stop ("On my way"). Question marks, exclamation points and longer messages are unchanged. Browser tabs count when their title contains one of the `chat_titles`.
+In a chat app, a one-sentence message loses its final full stop ("On my way"). Question marks, exclamation points and longer messages are unchanged. Browser tabs count when one of the `chat_titles` is a part of the tab's title on its own ("general - Acme - Slack").
 
-In an editor, a terminal or T3 Code, Murmur spells file and function names the way the text you're working in does: with `user_profile.rs` on screen, "user profile dot rs" is written `user_profile.rs`. A two-word name is only changed next to a word like "function" or "setting". This needs `screen_words`, and an app that lets Murmur read the focused text; not all editors and terminals do.
+In an editor, a terminal or T3 Code, Murmur spells a file name the way the text on screen does: with `user_profile.rs` in view, "user profile dot rs" is written `user_profile.rs`. Say the extension; other names are left as you said them. File names also keep a lowercase first letter at the start of a sentence. This needs `screen_words`, and an app that lets Murmur read its text; not all editors and terminals do.
 
 Turn both off, along with email formatting, with `format_by_context = false`.
 
@@ -186,9 +186,8 @@ Turn both off, along with email formatting, with `format_by_context = false`.
 | "Step one, … step two, …" | `1.`, `2.` |
 | "Bullet point, … bullet point, …" | `- ` items |
 | "One, … two, … three, …" | `1.`, `2.`, `3.` (needs at least three) |
-| "Shopping list, eggs, milk, bread" | `- ` items (needs at least three short ones) |
 
-"First, second, third" stays a sentence. Something you say after the last item can end up inside it, so dictate it separately if it does. Turn lists off with `spoken_lists = false`.
+"First, second, third" stays a sentence, and so does a run of commas ("shopping list, eggs, milk, bread"). Something you say after the last item can end up inside it, so dictate it separately if it does. Turn lists off with `spoken_lists = false`.
 
 ### Keeping history
 

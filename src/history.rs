@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Dictations kept in memory, and in the file.
 const RECENT: usize = 25;
 const SAVED: usize = 5_000;
+/// How many lines over that the file may grow before it's cut back.
+const SLACK: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectMethod {
@@ -73,17 +75,31 @@ pub fn load(p: &Path) -> std::io::Result<Vec<Saved>> {
 fn private(options: &mut std::fs::OpenOptions, p: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
-    options.create(true).open(p)
+    let f = options.create(true).open(p)?;
+    // the mode above is only for a new file
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(f)
 }
 
-fn write_lines<'a>(f: std::fs::File, entries: impl Iterator<Item = &'a Entry>) -> std::io::Result<()> {
+/// The file a rewrite goes through.
+fn tmp(p: &Path) -> PathBuf {
+    p.with_extension("jsonl.tmp")
+}
+
+fn delete(p: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
+fn write_lines<'a>(f: std::fs::File, entries: impl Iterator<Item = &'a Entry>) -> std::io::Result<std::fs::File> {
     let mut text = String::new();
     for e in entries {
         text.push_str(&serde_json::to_string(&Saved::from(e))?);
         text.push('\n');
     }
     let mut f = f;
-    f.write_all(text.as_bytes())
+    f.write_all(text.as_bytes())?;
+    Ok(f)
 }
 
 pub struct History {
@@ -91,11 +107,13 @@ pub struct History {
     items: VecDeque<Entry>,
     /// history.jsonl, while it's kept.
     file: Option<PathBuf>,
+    /// Lines added to it since it was last written whole.
+    added: usize,
 }
 
 impl History {
     pub fn new(cap: usize) -> Self {
-        History { cap, items: VecDeque::new(), file: None }
+        History { cap, items: VecDeque::new(), file: None, added: 0 }
     }
 
     /// In memory only until `keep` says otherwise.
@@ -118,14 +136,14 @@ impl History {
         self.rewrite()
     }
 
-    /// Stops keeping it, and deletes the file: turned off, nothing dictated stays on disk.
-    pub fn forget(&mut self) -> std::io::Result<()> {
-        let Some(file) = self.file.as_ref() else { return Ok(()) };
-        std::fs::remove_file(file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+    /// Stops keeping it, and deletes `file`: turned off, nothing dictated stays on disk. Nothing
+    /// more is written even when the delete fails.
+    pub fn forget(&mut self, file: &Path) -> std::io::Result<()> {
         self.file = None;
         self.cap = RECENT;
         self.trim();
-        Ok(())
+        let both = [delete(&tmp(file)), delete(file)];
+        both.into_iter().collect()
     }
 
     fn trim(&mut self) {
@@ -134,16 +152,19 @@ impl History {
     }
 
     /// Writes the whole file again, through a temporary one.
-    fn rewrite(&self) -> std::io::Result<()> {
+    fn rewrite(&mut self) -> std::io::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
-        let tmp = file.with_extension("jsonl.tmp");
+        let tmp = tmp(file);
         let f = private(std::fs::OpenOptions::new().write(true).truncate(true), &tmp)?;
-        write_lines(f, self.items.iter())?;
-        std::fs::rename(&tmp, file)
+        // on the disk before it replaces the good one
+        write_lines(f, self.items.iter())?.sync_all()?;
+        std::fs::rename(&tmp, file)?;
+        self.added = 0;
+        Ok(())
     }
 
     /// After a change to what's already saved.
-    fn save(&self) {
+    fn save(&mut self) {
         // never the text: the log is shared in bug reports
         if let Err(e) = self.rewrite() {
             log::warn!("history: {e}");
@@ -155,12 +176,17 @@ impl History {
             return;
         }
         self.items.push_back(e);
-        // the file is cut back to the cap the next time it's rewritten
         self.trim();
         if let Some(file) = &self.file {
             let added = private(std::fs::OpenOptions::new().append(true), file).and_then(|f| write_lines(f, self.items.back().into_iter()));
-            if let Err(e) = added {
+            self.added += 1;
+            // a failed write can leave half a line for the next one to run into, and the file is
+            // only cut back to the cap when it's written whole
+            if let Err(e) = &added {
                 log::warn!("history: {e}");
+            }
+            if added.is_err() || self.added > SLACK {
+                self.save();
             }
         }
     }
@@ -297,7 +323,9 @@ mod tests {
         assert!(again.last().unwrap().inject.is_none(), "nothing from an earlier run can be undone");
         again.remove_rows(&[1]);
         assert_eq!(texts(&p), ["before it was turned on", "right"]);
-        again.forget().unwrap();
+        std::fs::write(tmp(&p), "left by a crash").unwrap();
+        again.forget(&p).unwrap();
+        assert!(!tmp(&p).exists());
         assert!(!p.exists());
         again.push(e("after"));
         assert!(!p.exists(), "off means nothing is written");
@@ -314,11 +342,42 @@ mod tests {
         assert_eq!(texts(&p).first().unwrap(), "3");
     }
 
+    #[test]
+    fn the_file_is_cut_back_while_running() {
+        let p = file("slack");
+        let mut h = History::new(3);
+        h.file = Some(p.clone());
+        for i in 0..=SLACK {
+            h.push(e(&i.to_string()));
+        }
+        assert_eq!(texts(&p).len(), 3);
+    }
+
+    #[test]
+    fn off_stops_writing_even_when_the_file_cannot_be_deleted() {
+        let p = file("stuck");
+        let mut h = History::recent();
+        h.keep(p.clone()).unwrap();
+        // a folder in its place: remove_file fails
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(h.forget(&p).is_err());
+        std::fs::remove_dir(&p).unwrap();
+        h.push(e("after"));
+        assert!(!p.exists());
+        // and a file that was never opened this run is still deleted
+        std::fs::write(&p, "{}").unwrap();
+        History::recent().forget(&p).unwrap();
+        assert!(!p.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_its_owner_can_read_it() {
         use std::os::unix::fs::PermissionsExt;
         let p = file("mode");
+        std::fs::write(&p, "").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut h = History::recent();
         h.keep(p.clone()).unwrap();
         h.push(e("a"));
