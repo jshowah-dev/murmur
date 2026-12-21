@@ -14,6 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowText
 pub enum Profile {
     Plain,
     Email,
+    /// Slack, Messages and the like: a one-sentence message loses its full stop.
+    Chat,
+    /// Editors and terminals: names on screen are spelled as the code spells them.
+    Code,
 }
 
 impl Profile {
@@ -21,7 +25,13 @@ impl Profile {
         match self {
             Profile::Plain => "plain",
             Profile::Email => "email",
+            Profile::Chat => "chat",
+            Profile::Code => "code",
         }
+    }
+
+    pub fn from_name(name: &str) -> Profile {
+        [Profile::Email, Profile::Chat, Profile::Code].into_iter().find(|p| p.name() == name).unwrap_or(Profile::Plain)
     }
 }
 
@@ -51,16 +61,21 @@ fn is_browser(exe: &str) -> bool {
 
 pub fn classify(exe: &str, title: &str, cfg: &Config) -> Profile {
     let exe = exe.to_lowercase();
-    if !exe.is_empty() && cfg.email_apps.iter().any(|a| a.to_lowercase() == exe) {
-        return Profile::Email;
+    if exe.is_empty() {
+        return Profile::Plain;
     }
-    if is_browser(&exe) {
-        let title = title.to_lowercase();
-        if cfg.email_titles.iter().any(|t| !t.is_empty() && title.contains(&t.to_lowercase())) {
-            return Profile::Email;
-        }
+    let title = if is_browser(&exe) { title.to_lowercase() } else { String::new() };
+    let app = |apps: &[String]| apps.iter().any(|a| a.to_lowercase() == exe);
+    let titled = |titles: &[String]| titles.iter().any(|t| !t.is_empty() && title.contains(&t.to_lowercase()));
+    if app(&cfg.email_apps) || titled(&cfg.email_titles) {
+        Profile::Email
+    } else if app(&cfg.chat_apps) || titled(&cfg.chat_titles) {
+        Profile::Chat
+    } else if app(&cfg.code_apps) {
+        Profile::Code
+    } else {
+        Profile::Plain
     }
-    Profile::Plain
 }
 
 /// The foreground window and its exe file name. `None` when there is no window or the process
@@ -253,6 +268,23 @@ mod tests {
     fn profile_names() {
         assert_eq!(Profile::Plain.name(), "plain");
         assert_eq!(Profile::Email.name(), "email");
+        for p in [Profile::Plain, Profile::Email, Profile::Chat, Profile::Code] {
+            assert_eq!(Profile::from_name(p.name()), p);
+        }
+    }
+
+    #[test]
+    fn chat_and_code_apps() {
+        let c = Config::default();
+        for exe in ["com.tinyspeck.slackmacgap", "com.apple.MobileSMS", "com.microsoft.teams2", "slack.exe", "ms-teams.exe"] {
+            assert_eq!(classify(exe, "", &c), Profile::Chat, "{exe}");
+        }
+        for exe in ["com.microsoft.VSCode", "com.apple.Terminal", "dev.zed.Zed", "Code.exe", "WindowsTerminal.exe"] {
+            assert_eq!(classify(exe, "", &c), Profile::Code, "{exe}");
+        }
+        assert_eq!(classify("com.google.Chrome", "general (Channel) - Acme - Slack", &c), Profile::Chat);
+        assert_eq!(classify("com.apple.TextEdit", "Slack notes.txt", &c), Profile::Plain);
+        assert_eq!(classify("chrome.exe", "Slack digest - Gmail", &c), Profile::Email, "email wins");
     }
 
     #[test]

@@ -207,7 +207,7 @@ mod tests {
     fn correction_only_considers_fresh_pastes_in_the_original_target() {
         use crate::history::{Entry, InjectRecord};
         let now = std::time::Instant::now();
-        let mut entry = Entry { raw: "a".into(), cleaned: "a".into(), inject: None, at: now };
+        let mut entry = Entry { raw: "a".into(), cleaned: "a".into(), inject: None, at: std::time::SystemTime::now() };
         assert!(!pasted_here(&entry, 9));
         for (method, age, target, eligible) in [
             (InjectMethod::Paste, 1, 9, true), (InjectMethod::Paste, 1, 8, false),

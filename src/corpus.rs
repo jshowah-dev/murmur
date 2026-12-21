@@ -15,7 +15,7 @@ pub struct Item {
     pub t: u64,
     pub raw: String,
     pub cleaned: String,
-    /// "plain" or "email"; absent on a fix, which takes the dictation's.
+    /// `Profile::name`; absent on a fix, which takes the dictation's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// What fix-last corrected `cleaned` to.
@@ -72,11 +72,7 @@ pub fn load(p: &Path) -> std::io::Result<Vec<Item>> {
 }
 
 pub fn profile(item: &Item) -> Profile {
-    if item.profile.as_deref() == Some(Profile::Email.name()) {
-        Profile::Email
-    } else {
-        Profile::Plain
-    }
+    item.profile.as_deref().map_or(Profile::Plain, Profile::from_name)
 }
 
 #[cfg(test)]

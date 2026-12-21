@@ -148,7 +148,7 @@ begin
       DelTree(ExpandConstant('{localappdata}\Murmur\models'), True, True, True);
       RemoveDir(ExpandConstant('{localappdata}\Murmur'));
     end;
-    if MsgBox('Delete your settings, dictionary and snippets?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    if MsgBox('Delete your settings, dictionary, snippets and any saved history?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(ExpandConstant('{userappdata}\Murmur'), True, True, True);
   end;
 end;

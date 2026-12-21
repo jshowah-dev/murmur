@@ -1,4 +1,5 @@
 use crate::cleanup;
+use murmur_lib::{code_names, shape};
 use crate::config::Config;
 use crate::context::{self, Profile};
 use crate::dictionary::{self, Dictionary, DictionaryFile};
@@ -13,7 +14,7 @@ use crate::vad::Vad;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub enum PipelineCmd {
     Start,
@@ -50,6 +51,17 @@ fn audio_after_release(queued: Duration) -> usize {
     queued.min(crate::app::RELEASE_TAIL).as_millis() as usize * 16
 }
 
+/// What the field dictated into has on it: names, and the file names and identifiers code spells.
+#[derive(Default)]
+struct Screen {
+    names: Vec<String>,
+    code: Vec<String>,
+}
+
+fn read_screen() -> Screen {
+    crate::caret::field_text().map(|t| Screen { names: context::screen_words(&t), code: code_names::find(&t) }).unwrap_or_default()
+}
+
 struct State {
     cfg: Config,
     dict: Arc<Mutex<Dictionary>>,
@@ -65,7 +77,9 @@ struct State {
     /// The live preview's thread, when it's on: it hears the same audio and each chunk's text.
     preview: Option<Sender<PreviewCmd>>,
     /// Names being read from the field dictated into, started as the key goes down.
-    screen: Option<JoinHandle<Vec<String>>>,
+    screen: Option<JoinHandle<Screen>>,
+    /// Where a chat message was left without its full stop, and the letter it ends on.
+    unstopped: Option<(isize, char)>,
 }
 
 impl State {
@@ -121,7 +135,7 @@ impl State {
         crate::rewrite::warm(&self.cfg);
         // read while you speak: an Accessibility round trip to the app can take tens of ms
         self.screen = self.cfg.screen_words.then(|| {
-            thread::spawn(|| crate::caret::field_text().map(|t| context::screen_words(&t)).unwrap_or_default())
+            thread::spawn(read_screen)
         });
         self.speech.clear();
         self.recording = true;
@@ -168,7 +182,7 @@ impl State {
                 // An app's first Accessibility query can come back empty while it builds its tree
                 // (Outlook, 2026-11-20: 0 names at key-down, 24 once asked again), so ask again.
                 let screen = screen.map(|h| h.join().unwrap_or_default()).map(|w| {
-                    if w.is_empty() { crate::caret::field_text().map(|t| context::screen_words(&t)).unwrap_or_default() } else { w }
+                    if w.names.is_empty() { read_screen() } else { w }
                 });
                 (profile, before, screen.unwrap_or_default())
             })
@@ -181,7 +195,7 @@ impl State {
         let decoded = Instant::now();
         let raw = self.speech.take_text();
         if raw.is_empty() {
-            let _ = self.tx.send(PipelineMsg::Done(Entry { raw: String::new(), cleaned: String::new(), inject: None, at: Instant::now() }));
+            let _ = self.tx.send(PipelineMsg::Done(Entry { raw: String::new(), cleaned: String::new(), inject: None, at: SystemTime::now() }));
             return;
         }
         log::debug!("raw: {raw}");
@@ -201,30 +215,34 @@ impl State {
         if let Some(p) = self.dict_file.refresh(&self.dict) {
             let _ = self.tx.send(PipelineMsg::FileProblem(p));
         }
-        let (profile, before, screen) = lookup.and_then(|h| h.join().ok()).unwrap_or((Profile::Plain, None, Vec::new()));
-        log::info!("profile: {}, {} names on screen", profile.name(), screen.len());
+        let (profile, before, screen) = lookup.and_then(|h| h.join().ok()).unwrap_or((Profile::Plain, None, Screen::default()));
+        log::info!("profile: {}, {} names on screen", profile.name(), screen.names.len());
         let cleaned = {
             let d = self.dict.lock().unwrap_or_else(|e| e.into_inner());
-            cleanup::clean_with_screen(&raw, &d, &self.snippets.current, &self.cfg, profile, &screen)
+            cleanup::clean_with_screen(&raw, &d, &self.snippets.current, &self.cfg, profile, &screen.names, &screen.code)
         };
         // A filler-only dictation must not overwrite the clipboard or a selection.
         // An explicit newline is meaningful, so don't trim here.
         if cleaned.is_empty() {
-            let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject: None, at: Instant::now() }));
+            let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject: None, at: SystemTime::now() }));
             return;
         }
-        let cleaned = crate::rewrite::rewrite(&self.cfg, &cleaned).unwrap_or(cleaned);
+        let cleaned = crate::rewrite::rewrite(&self.cfg, &cleaned).map(|t| shape::apply(&t, profile, &screen.code)).unwrap_or(cleaned);
         let cleaned_at = Instant::now();
         if self.cfg.keep_corpus {
             murmur_lib::corpus::dictated(&raw, &cleaned, profile);
         }
         if cleanup::opens_with_scratch(&raw, &self.cfg) {
             log::info!("scratch that, then {} chars", cleaned.chars().count());
-            let _ = self.tx.send(PipelineMsg::Replace(Entry { raw, cleaned, inject: None, at: Instant::now() }, target));
+            let _ = self.tx.send(PipelineMsg::Replace(Entry { raw, cleaned, inject: None, at: SystemTime::now() }, target));
             return;
         }
         // paste falls back to typing the text in, so an error here is only logged
-        let pasted = cleanup::spaced_after(before, &cleaned);
+        let dropped = self.unstopped.take().filter(|(t, _)| *t == target && profile == Profile::Chat).map(|(_, c)| c);
+        let pasted = shape::resume(before, dropped, cleanup::spaced_after(before, &cleaned));
+        if profile == Profile::Chat && !cleaned.contains('\n') {
+            self.unstopped = cleaned.chars().last().filter(|c| c.is_alphanumeric()).map(|c| (target, c));
+        }
         let inject = inject::paste(&pasted, target).map_err(|e| log::error!("paste: {e:#}")).ok();
         let ms = |a: Instant, b: Instant| b.duration_since(a).as_millis();
         log::info!(
@@ -236,7 +254,7 @@ impl State {
             ms(decoded, cleaned_at),
             cleaned_at.elapsed().as_millis()
         );
-        let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject, at: Instant::now() }));
+        let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject, at: SystemTime::now() }));
     }
 
     /// Rewrites the selected text by the spoken instruction and pastes the result over it.
@@ -258,7 +276,7 @@ impl State {
                 let inject = if crate::caret::selected_text().as_deref() == Some(selected.as_str()) {
                     inject::paste(&text, target).map_err(|e| log::error!("paste: {e:#}")).ok()
                 } else { None };
-                let _ = self.tx.send(PipelineMsg::Done(Entry { raw: instruction, cleaned: text, inject, at: Instant::now() }));
+                let _ = self.tx.send(PipelineMsg::Done(Entry { raw: instruction, cleaned: text, inject, at: SystemTime::now() }));
             }
             Err(e) => {
                 log::warn!("edit: {e:#}");
@@ -275,7 +293,7 @@ impl State {
         if let Some(v) = self.vad.as_mut() {
             v.reset();
         }
-        let _ = self.tx.send(PipelineMsg::Done(Entry { raw: String::new(), cleaned: String::new(), inject: None, at: Instant::now() }));
+        let _ = self.tx.send(PipelineMsg::Done(Entry { raw: String::new(), cleaned: String::new(), inject: None, at: SystemTime::now() }));
     }
 
     fn maybe_unload(&mut self) {
@@ -299,7 +317,7 @@ pub fn spawn(
     thread::Builder::new()
         .name("pipeline".into())
         .spawn(move || {
-            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: Dictation::default(), recording: false, last_used: Instant::now(), preview, screen: None };
+            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: Dictation::default(), recording: false, last_used: Instant::now(), preview, screen: None, unstopped: None };
             // Spec § Error handling: a panic is logged and the loop restarts; the tray survives.
             loop {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut st, &rx)));

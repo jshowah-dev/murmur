@@ -1,5 +1,15 @@
+//! Recent dictations. In memory only, unless `keep_history` is on: then they're also in
+//! history.jsonl, one JSON object per line, so they survive a restart and `mcp` can read them.
+
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Dictations kept in memory, and in the file.
+const RECENT: usize = 25;
+const SAVED: usize = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectMethod {
@@ -20,26 +30,139 @@ pub struct Entry {
     pub cleaned: String,
     pub inject: Option<InjectRecord>,
     /// When the dictation finished, whether or not the paste worked.
-    pub at: Instant,
+    pub at: SystemTime,
+}
+
+/// One line of history.jsonl.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    /// Seconds since 1970.
+    pub t: u64,
+    pub text: String,
+    /// What the recognizer wrote, before cleanup.
+    pub heard: String,
+}
+
+impl From<&Entry> for Saved {
+    fn from(e: &Entry) -> Saved {
+        Saved { t: e.at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()), text: e.cleaned.clone(), heard: e.raw.clone() }
+    }
+}
+
+impl From<Saved> for Entry {
+    fn from(s: Saved) -> Entry {
+        Entry { raw: s.heard, cleaned: s.text, inject: None, at: UNIX_EPOCH.checked_add(Duration::from_secs(s.t)).unwrap_or(UNIX_EPOCH) }
+    }
+}
+
+pub fn path() -> PathBuf {
+    crate::config::config_dir().join("history.jsonl")
+}
+
+/// The saved dictations, oldest first; none when there's no file. A line that won't parse is
+/// skipped: Murmur may be halfway through writing the last one.
+pub fn load(p: &Path) -> std::io::Result<Vec<Saved>> {
+    match std::fs::read(p) {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens `p` for writing, readable by its owner only.
+fn private(options: &mut std::fs::OpenOptions, p: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options.create(true).open(p)
+}
+
+fn write_lines<'a>(f: std::fs::File, entries: impl Iterator<Item = &'a Entry>) -> std::io::Result<()> {
+    let mut text = String::new();
+    for e in entries {
+        text.push_str(&serde_json::to_string(&Saved::from(e))?);
+        text.push('\n');
+    }
+    let mut f = f;
+    f.write_all(text.as_bytes())
 }
 
 pub struct History {
     cap: usize,
     items: VecDeque<Entry>,
+    /// history.jsonl, while it's kept.
+    file: Option<PathBuf>,
 }
 
 impl History {
     pub fn new(cap: usize) -> Self {
-        History { cap, items: VecDeque::with_capacity(cap) }
+        History { cap, items: VecDeque::new(), file: None }
     }
+
+    /// In memory only until `keep` says otherwise.
+    pub fn recent() -> Self {
+        Self::new(RECENT)
+    }
+
+    /// Starts keeping History in `file`, with whatever it already holds.
+    pub fn keep(&mut self, file: PathBuf) -> std::io::Result<()> {
+        if self.file.is_some() {
+            return Ok(());
+        }
+        let saved = load(&file)?;
+        for s in saved.into_iter().rev() {
+            self.items.push_front(s.into());
+        }
+        self.cap = SAVED;
+        self.trim();
+        self.file = Some(file);
+        self.rewrite()
+    }
+
+    /// Stops keeping it, and deletes the file: turned off, nothing dictated stays on disk.
+    pub fn forget(&mut self) -> std::io::Result<()> {
+        let Some(file) = self.file.as_ref() else { return Ok(()) };
+        std::fs::remove_file(file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+        self.file = None;
+        self.cap = RECENT;
+        self.trim();
+        Ok(())
+    }
+
+    fn trim(&mut self) {
+        let over = self.items.len().saturating_sub(self.cap);
+        self.items.drain(..over);
+    }
+
+    /// Writes the whole file again, through a temporary one.
+    fn rewrite(&self) -> std::io::Result<()> {
+        let Some(file) = &self.file else { return Ok(()) };
+        let tmp = file.with_extension("jsonl.tmp");
+        let f = private(std::fs::OpenOptions::new().write(true).truncate(true), &tmp)?;
+        write_lines(f, self.items.iter())?;
+        std::fs::rename(&tmp, file)
+    }
+
+    /// After a change to what's already saved.
+    fn save(&self) {
+        // never the text: the log is shared in bug reports
+        if let Err(e) = self.rewrite() {
+            log::warn!("history: {e}");
+        }
+    }
+
     pub fn push(&mut self, e: Entry) {
         if self.cap == 0 {
             return;
         }
-        if self.items.len() == self.cap {
-            self.items.pop_front();
-        }
         self.items.push_back(e);
+        // the file is cut back to the cap the next time it's rewritten
+        self.trim();
+        if let Some(file) = &self.file {
+            let added = private(std::fs::OpenOptions::new().append(true), file).and_then(|f| write_lines(f, self.items.back().into_iter()));
+            if let Err(e) = added {
+                log::warn!("history: {e}");
+            }
+        }
     }
     pub fn newest_first(&self) -> impl Iterator<Item = &Entry> {
         self.items.iter().rev()
@@ -54,15 +177,22 @@ impl History {
     /// The modal history window lists entries newest first. Never let deletion
     /// expose an older paste as the next automatic undo target.
     pub fn remove_rows(&mut self, rows: &[usize]) {
+        if rows.is_empty() {
+            return;
+        }
+        let rows: std::collections::HashSet<usize> = rows.iter().copied().collect();
         let mut index = self.items.len();
         self.items.retain(|_| { index -= 1; !rows.contains(&index) });
         if rows.contains(&0) {
             if let Some(last) = self.items.back_mut() { last.inject = None; }
         }
+        self.save();
     }
 
     pub fn pop_last(&mut self) -> Option<Entry> {
-        self.items.pop_back()
+        let last = self.items.pop_back();
+        self.save();
+        last
     }
     pub fn set_last_injection(&mut self, record: Option<InjectRecord>) {
         if let Some(last) = self.items.back_mut() { last.inject = record; }
@@ -71,6 +201,7 @@ impl History {
         if let Some(e) = self.items.back_mut() {
             e.cleaned = text;
         }
+        self.save();
     }
 }
 
@@ -79,7 +210,7 @@ mod tests {
     use super::*;
 
     fn e(s: &str) -> Entry {
-        Entry { raw: s.into(), cleaned: s.into(), inject: None, at: Instant::now() }
+        Entry { raw: s.into(), cleaned: s.into(), inject: None, at: SystemTime::now() }
     }
 
     #[test]
@@ -134,5 +265,73 @@ mod tests {
         h.push(e("a"));
         h.replace_last_cleaned("A".into());
         assert_eq!(h.last().unwrap().cleaned, "A");
+    }
+
+    fn file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("murmur-history-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("history.jsonl")
+    }
+
+    fn texts(p: &Path) -> Vec<String> {
+        load(p).unwrap().into_iter().map(|s| s.text).collect()
+    }
+
+    #[test]
+    fn kept_history_is_there_after_a_restart() {
+        let p = file("restart");
+        let mut h = History::recent();
+        h.push(e("before it was turned on"));
+        h.keep(p.clone()).unwrap();
+        h.push(e("two\nlines"));
+        h.push(e("wrong"));
+        h.replace_last_cleaned("right".into());
+        h.push(e("scratched"));
+        h.pop_last();
+        assert_eq!(texts(&p), ["before it was turned on", "two\nlines", "right"]);
+        let mut again = History::recent();
+        again.keep(p.clone()).unwrap();
+        assert_eq!(again.last().unwrap().cleaned, "right");
+        assert_eq!(again.last().unwrap().raw, "wrong");
+        assert!(again.last().unwrap().inject.is_none(), "nothing from an earlier run can be undone");
+        again.remove_rows(&[1]);
+        assert_eq!(texts(&p), ["before it was turned on", "right"]);
+        again.forget().unwrap();
+        assert!(!p.exists());
+        again.push(e("after"));
+        assert!(!p.exists(), "off means nothing is written");
+    }
+
+    #[test]
+    fn a_line_cut_short_is_skipped_and_the_file_is_capped() {
+        let p = file("cap");
+        let line = |i: usize| format!("{{\"t\":{i},\"text\":\"{i}\",\"heard\":\"\"}}\n");
+        std::fs::write(&p, (0..SAVED + 3).map(line).collect::<String>() + "{\"t\":9,\"te").unwrap();
+        let mut h = History::recent();
+        h.keep(p.clone()).unwrap();
+        assert_eq!(h.len(), SAVED);
+        assert_eq!(texts(&p).first().unwrap(), "3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_its_owner_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = file("mode");
+        let mut h = History::recent();
+        h.keep(p.clone()).unwrap();
+        h.push(e("a"));
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn memory_only_writes_nothing() {
+        let mut h = History::recent();
+        for i in 0..30 {
+            h.push(e(&i.to_string()));
+        }
+        assert_eq!(h.len(), RECENT);
+        assert!(h.file.is_none());
     }
 }

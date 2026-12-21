@@ -590,7 +590,7 @@ fn apply_symbols(text: &str, symbols: &std::collections::BTreeMap<String, String
             _ if article => false,
             Profile::Email => sym == "@" || (sym == "." && left && right),
             // a joiner needs something after it with no pause: "the hundred yard dash." stays
-            Profile::Plain => match sym {
+            _ => match sym {
                 "(" | "[" | "{" | ")" | "]" | "}" => true,
                 "%" | ":" => left,
                 _ => right,
@@ -1217,11 +1217,12 @@ fn apply_punctuation(text: &str) -> String {
 }
 
 pub fn clean(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, profile: Profile) -> String {
-    clean_with_screen(text, dict, snippets, cfg, profile, dict.screen_words())
+    clean_with_screen(text, dict, snippets, cfg, profile, dict.screen_words(), &[])
 }
 
 /// Borrow this recording's screen names without copying the user's entire dictionary.
-pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, profile: Profile, screen: &[String]) -> String {
+/// `code_names` are the file names and identifiers on screen, for `Profile::Code`.
+pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config, profile: Profile, screen: &[String], code_names: &[String]) -> String {
     // before strip_fillers, so a sentence-opening filler ("I think. Uh set a reminder.") doesn't
     // leave a lowercase word after "." that looks like a mid-sentence split, and before
     // apply_punctuation so an explicit "full stop" keeps its sentence break
@@ -1260,8 +1261,11 @@ pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg
     // before the snippets come back, so their text is never reshaped or read as a name
     let s = match profile {
         Profile::Email => crate::email::format(s),
-        Profile::Plain => s.to_string(),
+        _ => s.to_string(),
     };
+    // after the email's sign-off has its own lines, so it isn't part of the last item
+    let s = if cfg.spoken_lists { crate::lists::format(&s) } else { s };
+    let s = crate::shape::apply(&s, profile, code_names);
     crate::snippets::restore(&s, &expansions)
 }
 
@@ -1299,7 +1303,7 @@ mod tests {
         let snippets = Snippets::default();
         let screen = vec!["Vanaja".into()];
         let said = "Thanks benaja, talk soon.";
-        assert_eq!(super::clean_with_screen(said, &d, &snippets, &c, Profile::Plain, &screen), "Thanks Vanaja, talk soon.");
+        assert_eq!(super::clean_with_screen(said, &d, &snippets, &c, Profile::Plain, &screen, &[]), "Thanks Vanaja, talk soon.");
         assert_eq!(clean(said, &d, &snippets, &c), said);
     }
 
@@ -1309,6 +1313,30 @@ mod tests {
         let snippets = Snippets::default();
         assert_eq!(clean("Um, uh.", &d, &snippets, &c), "");
         assert_eq!(clean("New line.", &d, &snippets, &c), "\n");
+    }
+
+    /// Spoken lists as Parakeet wrote them, through the whole pipeline.
+    #[test]
+    fn lists_and_app_shaping_survive_the_whole_pipeline() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        assert_eq!(
+            super::clean("Hi Sarah, here is what I need. Number 1: the invoice. Number 2: the signed contract. Thanks, Jeff.", &d, &none, &c, Profile::Email),
+            "Hi Sarah,\n\nHere is what I need:\n1. The invoice\n2. The signed contract\n\nThanks,\nJeff"
+        );
+        let said = "Three things. One, the build is broken. Two, the tests are slow. Three, nobody owns the deploy.";
+        for small_numbers_as_digits in [false, true] {
+            let c = Config { small_numbers_as_digits, ..c.clone() };
+            let got = clean(said, &d, &none, &c);
+            assert!(got.ends_with(" things:\n1. The build is broken\n2. The tests are slow\n3. Nobody owns the deploy"), "{got}");
+        }
+        assert_eq!(clean(said, &d, &none, &Config { spoken_lists: false, ..c.clone() }), said);
+        assert_eq!(super::clean("Um, sounds good.", &d, &none, &c, Profile::Chat), "Sounds good");
+        let names = crate::code_names::find("src/TodoList.tsx  small_numbers_as_digits");
+        assert_eq!(
+            super::clean_with_screen("Open to do list dot tsx and turn on small numbers as digits.", &d, &none, &c, Profile::Code, &[], &names),
+            "Open TodoList.tsx and turn on small_numbers_as_digits."
+        );
     }
 
     #[test]

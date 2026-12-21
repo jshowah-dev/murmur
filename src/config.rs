@@ -33,14 +33,23 @@ pub struct Config {
     pub hands_free_max_minutes: u64,
     /// Also log dictated text (DEBUG level). Off by default for privacy.
     pub debug_log: bool,
-    /// Shape the text for the app it lands in. Only email is recognised: a dictated greeting
-    /// and sign-off get their own lines. false = the same output everywhere.
+    /// Shape the text for the app it lands in. Email: a dictated greeting and sign-off get their
+    /// own lines. Chat: a one-sentence message loses its full stop. Code: file names and
+    /// identifiers take the spelling on screen. false = the same output everywhere.
     pub format_by_context: bool,
     /// Apps treated as email, compared without regard to case: exe names on Windows, bundle ids
     /// on macOS. Each system ignores the other's, so one list serves both.
     pub email_apps: Vec<String>,
     /// Window-title fragments treated as email. They count in browsers only.
     pub email_titles: Vec<String>,
+    /// Apps treated as chat, named as in `email_apps`.
+    pub chat_apps: Vec<String>,
+    /// Window-title fragments treated as chat, in browsers only.
+    pub chat_titles: Vec<String>,
+    /// Editors and terminals, named as in `email_apps`.
+    pub code_apps: Vec<String>,
+    /// Turn a spoken list ("number one, … number two, …") into one item per line.
+    pub spoken_lists: bool,
     /// Spoken words that become symbols ("dot" → "."). A `[symbols]` table in config.toml
     /// replaces the whole list. Empty = symbols stay as words.
     pub symbols: BTreeMap<String, String>,
@@ -63,6 +72,9 @@ pub struct Config {
     /// Keep every dictation's heard and pasted text, and your fix-last corrections, in
     /// corpus.jsonl beside this file, to measure accuracy on your own speech. Stays on this machine.
     pub keep_corpus: bool,
+    /// Keep History in history.jsonl beside this file, so it's there after a restart and
+    /// `murmur --mcp` can read it. false = History is only in memory.
+    pub keep_history: bool,
     /// Write small numbers (1–9) as digits in counts and labels ("step 1", "2 branches", "1 year"),
     /// while keeping "one" spelled out when it's a pronoun or prose determiner ("this one",
     /// "one continuous sentence", "one of the"). false = keep single-word numbers under 10 as words.
@@ -89,6 +101,10 @@ impl Default for Config {
             format_by_context: true,
             email_apps: EMAIL_APPS.iter().map(|s| s.to_string()).collect(),
             email_titles: ["Gmail", "Outlook", "Proton Mail", "Yahoo Mail"].iter().map(|s| s.to_string()).collect(),
+            chat_apps: CHAT_APPS.iter().map(|s| s.to_string()).collect(),
+            chat_titles: ["Slack", "Microsoft Teams", "WhatsApp", "Messenger", "Discord", "Telegram"].iter().map(|s| s.to_string()).collect(),
+            code_apps: CODE_APPS.iter().map(|s| s.to_string()).collect(),
+            spoken_lists: true,
             symbols: SYMBOLS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             live_preview: false,
             message_bubbles: false,
@@ -97,6 +113,7 @@ impl Default for Config {
             rewrite_url: "http://localhost:11434/v1".into(),
             rewrite_model: "gemma3:4b".into(),
             keep_corpus: false,
+            keep_history: false,
             small_numbers_as_digits: false,
         }
     }
@@ -117,6 +134,53 @@ const SYMBOLS: &[(&str, &str)] = &[
 ];
 
 const EMAIL_APPS: &[&str] =&["OUTLOOK.EXE", "olk.exe", "thunderbird.exe", "com.apple.mail", "com.microsoft.Outlook", "org.mozilla.thunderbird"];
+const CHAT_APPS: &[&str] = &[
+    "slack.exe",
+    "ms-teams.exe",
+    "Teams.exe",
+    "WhatsApp.exe",
+    "WhatsApp.Root.exe",
+    "Discord.exe",
+    "Telegram.exe",
+    "Signal.exe",
+    "com.apple.MobileSMS",
+    "com.tinyspeck.slackmacgap",
+    "com.microsoft.teams2",
+    "com.microsoft.teams",
+    "net.whatsapp.WhatsApp",
+    "com.hnc.Discord",
+    "ru.keepcoder.Telegram",
+    "com.tdesktop.Telegram",
+    "org.whispersystems.signal-desktop",
+];
+const CODE_APPS: &[&str] = &[
+    "Code.exe",
+    "Cursor.exe",
+    "Windsurf.exe",
+    "zed.exe",
+    "devenv.exe",
+    "idea64.exe",
+    "eclipse.exe",
+    "WindowsTerminal.exe",
+    "com.microsoft.VSCode",
+    "com.todesktop.230313mzl4w4u92", // Cursor
+    "com.exafunction.windsurf",
+    "dev.zed.Zed",
+    "com.apple.dt.Xcode",
+    "com.jetbrains.intellij",
+    "com.jetbrains.intellij.ce",
+    "com.jetbrains.WebStorm",
+    "com.jetbrains.pycharm",
+    "com.jetbrains.rustrover",
+    "com.sublimetext.4",
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "dev.warp.Warp-Stable",
+    "org.alacritty",
+    "net.kovidgoyal.kitty",
+    "com.github.wez.wezterm",
+];
 /// `email_apps` as releases before the Mac port wrote it.
 const WINDOWS_ONLY_EMAIL_APPS: &[&str] = &["OUTLOOK.EXE", "olk.exe", "thunderbird.exe"];
 
@@ -501,6 +565,8 @@ mod tests {
         assert!(c.format_by_context);
         assert_eq!(c.email_apps, vec!["OUTLOOK.EXE", "olk.exe", "thunderbird.exe", "com.apple.mail", "com.microsoft.Outlook", "org.mozilla.thunderbird"]);
         assert_eq!(c.email_titles, vec!["Gmail", "Outlook", "Proton Mail", "Yahoo Mail"]);
+        assert!(c.spoken_lists);
+        assert!(!c.keep_history, "nothing dictated is saved unless asked for");
     }
 
     #[test]

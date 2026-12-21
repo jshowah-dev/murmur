@@ -2,7 +2,7 @@
 
 use crate::{
     about_ui, audio, audio_out, autostart, caption, caret, cleanup, context, config, correction, correction_ui, dictionary, editor, history, history_ui, hotkey, hotkey_ui,
-    inject, model_fetch, motion, mote, notice, overlay, pipeline, platform, setup_ui, snippets, tray, update,
+    inject, mcp, model_fetch, motion, mote, notice, overlay, pipeline, platform, setup_ui, snippets, tray, update,
 };
 use anyhow::Result;
 use config::Config;
@@ -167,7 +167,8 @@ fn start_preview(cfg: &Config, dict: &Arc<Mutex<Dictionary>>, captions: crossbea
         }
     }
     // shaped as the paste will be, minus snippets: a trigger stays as words until you let go
-    let (dict, clean_cfg) = (dict.clone(), cfg.clone());
+    // and lists: the caption is one run of words
+    let (dict, clean_cfg) = (dict.clone(), Config { spoken_lists: false, ..cfg.clone() });
     let clean = move |raw: &str| {
         let d = dict.lock().unwrap_or_else(|e| e.into_inner());
         cleanup::clean(raw, &d, &snippets::Snippets::default(), &clean_cfg, context::Profile::Plain)
@@ -211,6 +212,10 @@ pub fn main() -> Result<()> {
             init_logging(false);
             return run();
         }
+    }
+    if std::env::args().nth(1).as_deref() == Some(mcp::FLAG) {
+        init_logging(false);
+        return mcp::run();
     }
     let editor_tab = wants_editor(std::env::args());
     init_logging(editor_tab.is_none());
@@ -300,7 +305,12 @@ pub fn main() -> Result<()> {
     }
     // until the first dictation with words: quitting before trying brings it back next launch
     let mut invite_open = setup_ui::invites(welcomed, model_missing);
-    let mut history = History::new(25);
+    let mut history = History::recent();
+    if cfg.keep_history {
+        if let Err(e) = history.keep(history::path()) {
+            log::error!("history: {e}");
+        }
+    }
 
     let (hk_tx, hk_rx) = unbounded::<HotkeyEvent>();
     let (cmd_tx, cmd_rx) = unbounded::<PipelineCmd>();
@@ -549,6 +559,13 @@ pub fn main() -> Result<()> {
                                     cfg.spoken_commands != next.spoken_commands || cfg.drop_stutters != next.drop_stutters ||
                                     cfg.self_corrections != next.self_corrections || cfg.small_numbers_as_digits != next.small_numbers_as_digits {
                                     preview_tx = next.live_preview.then(|| start_preview(&next, &dict, caption_tx.clone()));
+                                }
+                                if cfg.keep_history != next.keep_history {
+                                    let done = if next.keep_history { history.keep(history::path()) } else { history.forget() };
+                                    if let Err(e) = done {
+                                        log::error!("history: {e}");
+                                        tray.notify("Murmur", if next.keep_history { "Couldn’t save History." } else { "Couldn’t delete the saved History. Remove history.jsonl from the config folder." });
+                                    }
                                 }
                                 cfg = next;
                                 limit.store(cfg.hands_free_max().as_secs(), std::sync::atomic::Ordering::Relaxed);

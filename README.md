@@ -10,11 +10,13 @@ Offline push-to-talk dictation for Windows and macOS. Hold a key, speak, let go 
 - **Push-to-talk** — hold Right Ctrl (Right Option on a Mac; configurable), speak, release. Works in any app that accepts typing.
 - **Hands-free** — double-tap the key to keep recording without holding it. Tap again to finish, Esc to cancel. Stops on its own after 5 minutes.
 - **Spoken commands** — say "new line" or "new paragraph", or punctuation: "comma", "semicolon", "full stop", "question mark", "exclamation point". Punctuation is automatic too; say it only to force a mark. "Add a comma" and "literal comma" keep the word.
+- **Spoken lists** — say "number one … number two …", "bullet point …" or "shopping list, eggs, milk, bread" and get one item per line.
+- **Fits the app** — lays out emails, drops the final full stop from a one-line chat message, and spells file and function names the way your editor shows them.
 - **Filler removal** — drops "um", "uh", "er" and friends.
 - **Custom dictionary** — teach it names and jargon, with phonetic matching for near-misses.
 - **Fix last** — hold Shift with the key to edit the last dictation; Murmur learns your corrections into the dictionary.
 - **Snippets** — say a trigger phrase and a saved block of text is pasted instead.
-- **History** — search, expand, copy or delete the last 25 dictations, including the original recognition text.
+- **History** — search, expand, copy or delete the last 25 dictations, including the original recognition text. Optionally keep up to 5,000 after Murmur quits, and let Claude or another AI app on your computer read them.
 - **Settings** — choose and test a microphone, adjust cleanup, and change recording limits from the menu.
 - **Quiet while you talk** — mutes your speakers while the key is held.
 - **Fast, local model** — NVIDIA Parakeet TDT 0.6B v2 (int8) via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), CPU only.
@@ -55,7 +57,7 @@ Murmur lives in the menu bar, with a small pill above the Dock. To start it when
 
 ### Uninstall
 
-**Windows:** Settings → Apps → Murmur → Uninstall. It asks whether to also delete the speech model and your settings, dictionary and snippets; both default to keeping them. If you used the zip, quit Murmur, untick **Start with Windows** first, then delete the folder.
+**Windows:** Settings → Apps → Murmur → Uninstall. It asks whether to also delete the speech model and your settings, dictionary, snippets and saved history; both default to keeping them. If you used the zip, quit Murmur, untick **Start with Windows** first, then delete the folder.
 
 **macOS:** untick **Open at Login**, quit Murmur, and drag it from Applications to the Trash. Your settings and the model are in `~/Library/Application Support/Murmur`; delete that folder to remove them too. Remove Murmur from **System Settings → Privacy & Security → Accessibility** as well.
 
@@ -108,7 +110,7 @@ If you switch applications after releasing the key, Murmur checks the foreground
 
 **Fix Last** and the spoken command **Scratch that** only attempt Undo on a recent paste when the previous text is still immediately before the cursor and the app reports no selection. Some editors do not expose this information. In that case Fix Last copies the correction and Scratch That skips Undo. Check the destination before using either command, as identical text can occur more than once.
 
-History stays in memory for this session. Original shows what the recognizer heard, including words removed by cleanup or a voice editing instruction. Formatted shows the final result. Clearing History does not delete separately enabled corpus or debug logs.
+History holds the last 25 dictations in memory and is gone when Murmur quits, unless you [keep it](#keeping-history). Original shows what the recognizer heard, including words removed by cleanup or a voice editing instruction. Formatted shows the final result. Clearing History does not delete separately enabled corpus or debug logs.
 
 ## Configuration
 
@@ -127,15 +129,19 @@ Settings live in `config.toml` in the config folder (`%APPDATA%\Murmur` on Windo
 | `drop_stutters` | `true` | Drop a word said twice ("the the") or cut off and restarted ("pro professional"). Words doubled on purpose ("had had", "very very") stay |
 | `self_corrections` | `true` | Keep the second item when you correct yourself: "Tuesday, no, Wednesday" becomes "Wednesday", "at 3, I mean 4" becomes "at 4" |
 | `[symbols]` | slash, backslash, dot, dash, hyphen, underscore, colon, at sign, open paren, close paren, percent | Spoken words that become symbols: "jeff at sign showah dot co" becomes "jeff@showah.co". Say "literal dot" to keep the word. A `[symbols]` table you write replaces the whole list; an empty one keeps every symbol a word |
-| `format_by_context` | `true` | Shape the text for the app it lands in. Today that means email: a greeting and a sign-off get their own lines. `false` = the same output everywhere |
+| `format_by_context` | `true` | Shape the text for the app it lands in: [email](#email-formatting), [chat and code](#chat-and-code-formatting). `false` = the same output everywhere |
+| `spoken_lists` | `true` | Put the items of a [spoken list](#spoken-lists) on their own lines |
 | `screen_words` | `true` | Spell names the way the field you're typing in already spells them (a reply that names "Vanaja" gets "Vanaja", not "Benaja"). The field's text is read as you press the key, used for that dictation only, and never saved or logged. `false` = never read |
 | `rewrite` | `false` | Let a local AI model polish multi-word dictations for misplaced punctuation/sentence splits, context-dependent "1" vs "one", sound-alike ASR mistakes ("QA bill" → "QA build", "finance rolls" → "finance roles"), and loose self-corrections ("ship it today, sorry, ship it Friday after QA signs off"). A strict diff validator blocks paraphrasing, hallucinations, and answering prompts; anything rejected or past 2.5 s keeps the rules' text. Needs [Ollama](https://ollama.com) with `ollama pull gemma3:4b` (about 3 GB of memory while loaded, freed after 5 idle minutes). Nothing leaves your computer |
 | `rewrite_url` | `"http://localhost:11434/v1"` | The OpenAI-style server the rewrite talks to |
 | `rewrite_model` | `"gemma3:4b"` | The model it asks for |
 | `small_numbers_as_digits` | `false` | Write small numbers (2–9) as digits and "one" as `1` in labels, units, and numeric lists ("step 1", "1 year", "1 and 2"), while keeping "one" spelled out as a pronoun or prose determiner ("one continuous sentence", "this one", "one of the 2"). `false` = keep single-word numbers under 10 as words |
 | `keep_corpus` | `false` | Keep every dictation's heard and pasted text, plus your Shift-key fixes, in `corpus.jsonl` beside `config.toml`, to measure accuracy on your own speech (`cargo test --release --test corpus_replay -- --ignored --nocapture` replays it). The text stays on your computer; delete the file to clear it |
+| `keep_history` | `false` | Keep up to 5,000 dictations in `history.jsonl` beside `config.toml` so [History survives a restart](#keeping-history). Turning it off deletes the file |
 | `email_apps` | Outlook and Thunderbird on Windows; Mail, Outlook and Thunderbird on a Mac | Programs treated as email: exe names on Windows, bundle ids on a Mac (`com.apple.mail`). One list serves both; each system ignores the other's |
 | `email_titles` | `["Gmail", "Outlook", "Proton Mail", "Yahoo Mail"]` | Window-title text treated as email, in browsers only |
+| `chat_apps`, `chat_titles` | Slack, Teams, Discord, WhatsApp and others | Programs and browser-tab titles treated as chat, written like `email_apps` and `email_titles` |
+| `code_apps` | Common editors and terminals | Programs treated as code, written like `email_apps` |
 | `microphone` | `""` | System default, or the device ID saved by Settings → Audio |
 | `mic_always_on` | `true` | Keep the mic open between dictations so the first word isn't clipped; closes after `idle_unload_minutes` |
 | `mute_output` | `true` | Mute the speakers while the key is held |
@@ -163,6 +169,40 @@ Everywhere else the same words are pasted as one paragraph. Only the very start 
 Murmur recognises Outlook and Thunderbird (and Mail on a Mac) by program, and Gmail, Outlook, Proton Mail and Yahoo Mail in Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Arc and Safari by the tab title. Add your own with `email_apps` and `email_titles`, or turn the feature off with `format_by_context = false`.
 
 Limits: the greeting and sign-off are recognised from the punctuation the speech model writes, so a greeting it leaves unpunctuated ("Hi Sarah can you…") is pasted as usual. Any field in a webmail tab is treated as email, including its search box, as is any browser tab whose title contains one of the `email_titles`. "Thanks, Sarah." at the end is laid out as a sign-off even when you were thanking Sarah.
+
+### Chat and code formatting
+
+In a chat app, a one-sentence message loses its final full stop ("On my way"). Question marks, exclamation points and longer messages are unchanged. Browser tabs count when their title contains one of the `chat_titles`.
+
+In an editor or terminal, Murmur spells file and function names the way the text you're working in does: with `user_profile.rs` on screen, "user profile dot rs" is written `user_profile.rs`. A two-word name is only changed next to a word like "function" or "setting". This needs `screen_words`, and an app that lets Murmur read the focused text; not all editors and terminals do.
+
+Turn both off, along with email formatting, with `format_by_context = false`.
+
+### Spoken lists
+
+| Say | Get |
+|---|---|
+| "Here are the priorities. Number one, fix the login bug. Number two, ship the pricing page." | `1.` and `2.`, under "Here are the priorities:" |
+| "Step one, … step two, …" | `1.`, `2.` |
+| "Bullet point, … bullet point, …" | `- ` items |
+| "One, … two, … three, …" | `1.`, `2.`, `3.` (needs at least three) |
+| "Shopping list, eggs, milk, bread" | `- ` items (needs at least three short ones) |
+
+"First, second, third" stays a sentence. Something you say after the last item can end up inside it, so dictate it separately if it does. Turn lists off with `spoken_lists = false`.
+
+### Keeping history
+
+Tick **Settings → General → Keep history after Murmur quits**. From then on, dictations are saved as plain text in `history.jsonl` in the config folder, up to 5,000. Entries you delete in History are removed from the file, and turning the setting off deletes it.
+
+### Let Claude read your dictations
+
+With history kept, Murmur can act as a local, read-only [MCP](https://modelcontextprotocol.io) server, so you can ask Claude "what did I dictate about the deploy yesterday?". In **Settings → General**, click **Copy Claude Code command** and paste it in a terminal. For another app, set its MCP server command to Murmur's program with the argument `--mcp`:
+
+```bash
+claude mcp add --scope user murmur -- "/Applications/Murmur.app/Contents/MacOS/murmur" --mcp
+```
+
+The server offers `recent_dictations` and `search_dictations`, opens no network port and can't change anything. Murmur sends nothing itself, but an AI app sends what it reads to its own provider. Reconnect the server after Murmur updates.
 
 ### Dictionary
 
@@ -221,8 +261,9 @@ Your Name"""
 
 - Audio is processed in memory and never saved or sent anywhere.
 - Murmur goes online only to download the speech model and the live preview's model (once each, from the [sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)), to check this repository for a new version, and to download an update you choose to install.
+- History is only in memory unless you turn on `keep_history`, which saves it as text on your computer. An AI app you connect to it sends what it reads to its own provider.
 - `murmur.log` in the config folder records events, not what you said, unless you turn on `debug_log`.
-- To recognise an email app, Murmur reads the name and window title of the program you are dictating into. They are used for that one check and never stored or logged.
+- To recognise an email, chat or code app, Murmur reads the name and window title of the program you are dictating into. They are used for that one check and never stored or logged.
 
 ## Build from source
 

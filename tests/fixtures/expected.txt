@@ -6,3 +6,5 @@ open_the_jira_ticket_for_the_customer.wav	Open the Jira ticket for the customer.
 deploy_to_uat_after_the_build_finishes.wav	Deploy to UAT after the build finishes.
 thanks_new_line_jeff.wav	Thanks.\nJeff.
 #the_ear_build_passed_on_the_first_try.wav	The EAR build passed on the first try.
+numbered_list_of_priorities.wav	Here are the priorities for this week:\n1. Fix the login bug\n2. Ship the pricing page\n3. Call the bank
+bullet_point_list.wav	- Review the landing page\n- Send Austin the deck\n- Prep for Monday

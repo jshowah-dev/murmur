@@ -306,6 +306,11 @@ pub fn accept(input: &str, output: &str) -> Option<String> {
     if normalized == input {
         return None;
     }
+    // the words can all be there with a list run together or its bullets gone
+    let starts = |s: &str| s.lines().map(|l| l.split(' ').next().unwrap_or("").to_string()).filter(|w| w == "-" || w.ends_with('.')).collect::<Vec<_>>();
+    if input.contains('\n') && (input.lines().count() != normalized.lines().count() || starts(input) != starts(&normalized)) {
+        return None;
+    }
     let (before, after) = (words(input), words(&normalized));
     if after.is_empty() {
         return None;
@@ -432,6 +437,15 @@ mod tests {
         // Self-corrections still enter even if longer than POLISH_MAX_WORDS.
         let long = format!("{}. Actually, keep it short.", "word ".repeat(70).trim());
         assert!(wants_rewrite(&long));
+    }
+
+    #[test]
+    fn a_list_keeps_its_lines_and_markers() {
+        let list = "Two things:\n1. Check the QA bill\n2. Ship it";
+        assert_eq!(accept(list, "Two things: 1. Check the QA build 2. Ship it"), None);
+        assert_eq!(accept(list, "Two things:\none Check the QA bill\n2. Ship it"), None);
+        assert_eq!(accept(list, "Two things:\n1. Check the QA build\n2. Ship it").as_deref(), Some("Two things:\n1. Check the QA build\n2. Ship it"));
+        assert_eq!(accept("- Milk\n- Eggs", "Milk\nEggs"), None);
     }
 
     #[test]

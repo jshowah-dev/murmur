@@ -4,7 +4,7 @@ use eframe::egui::{
     self, text::LayoutJob, text::TextFormat, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Stroke,
     ViewportCommand,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const WIDTH: f32 = 540.0;
 const MAX_LIST: f32 = 460.0;
@@ -20,9 +20,13 @@ fn ago(secs: u64) -> String {
         0..5 => "just now".into(),
         5..60 => format!("{secs} s ago"),
         60..3600 => format!("{} min ago", secs / 60),
-        _ => format!("{} h ago", secs / 3600),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} d ago", secs / 86_400),
     }
 }
+
+/// Rows laid out at first, and added by each "Show more": saved history runs to thousands.
+const PAGE: usize = 100;
 
 #[derive(Default)]
 struct View {
@@ -32,9 +36,11 @@ struct View {
     confirm_clear: bool,
     removed: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
     copy_failed: bool,
+    /// Pages asked for beyond the first.
+    more: usize,
 }
 
-type Row = (String, String, Instant);
+type Row = (String, String, SystemTime);
 
 struct HistoryApp {
     view: View,
@@ -131,11 +137,15 @@ impl HistoryApp {
                 }
                 egui::ScrollArea::vertical().max_height(MAX_LIST).auto_shrink([false, true]).show(ui, |ui| {
                     let query = self.view.query.trim().to_lowercase();
-                    let mut found = false;
+                    let mut found = 0;
                     for (i, (cleaned, raw, at)) in self.items.iter().enumerate() {
                         let text = if self.view.original { raw } else { cleaned };
                         if self.view.removed.borrow().contains(&i) || (!query.is_empty() && !text.to_lowercase().contains(&query)) { continue; }
-                        found = true;
+                        if found == PAGE * (self.view.more + 1) {
+                            if ui.button("Show more").clicked() { self.view.more += 1; }
+                            break;
+                        }
+                        found += 1;
                         let expanded = self.view.expanded == Some(i);
                         let id = ui.scope_id().with(("row", i));
                         let hovered = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -146,7 +156,7 @@ impl HistoryApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(ago(at.elapsed().as_secs())).size(11.0).color(MUTED));
+                                    ui.label(egui::RichText::new(ago(at.elapsed().unwrap_or_default().as_secs())).size(11.0).color(MUTED));
                                     if ui.small_button(if expanded { "Collapse" } else { "Expand" }).clicked() {
                                         self.view.expanded = (!expanded).then_some(i);
                                     }
@@ -183,7 +193,7 @@ impl HistoryApp {
                             ctx.request_repaint();
                         }
                     }
-                    if !found && !empty { ui.label("No matching dictations"); }
+                    if found == 0 && !empty { ui.label("No matching dictations"); }
                 });
             });
 
@@ -202,7 +212,7 @@ pub fn show(items: Vec<Row>, key: String) -> Vec<usize> {
     { window(items, key) }
     #[cfg(target_os = "macos")]
     {
-        let items = items.into_iter().map(|(t, raw, at)| (t, raw, at.elapsed().as_millis() as u64)).collect();
+        let items = items.into_iter().map(|(t, raw, at)| (t, raw, at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs())).collect();
         crate::child::ask(FLAG, &Request { items, key }).unwrap_or_default()
     }
 }
@@ -211,7 +221,7 @@ pub fn show(items: Vec<Row>, key: String) -> Vec<usize> {
 #[cfg(target_os = "macos")]
 pub const FLAG: &str = "--history";
 
-/// Each dictation with how many milliseconds ago it was heard.
+/// Each dictation with when it was heard, in seconds since 1970.
 #[cfg(target_os = "macos")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 struct Request {
@@ -223,8 +233,7 @@ struct Request {
 #[cfg(target_os = "macos")]
 pub fn run_child() -> anyhow::Result<()> {
     crate::child::serve(|r: Request| {
-        let now = Instant::now();
-        let items = r.items.into_iter().map(|(t, raw, ms)| (t, raw, now.checked_sub(Duration::from_millis(ms)).unwrap_or(now))).collect();
+        let items = r.items.into_iter().map(|(t, raw, secs)| (t, raw, SystemTime::UNIX_EPOCH + Duration::from_secs(secs))).collect();
         Some(window(items, r.key))
     })
 }
@@ -278,7 +287,7 @@ mod tests {
 
     /// Past the frame that takes focus, so a test doesn't.
     fn app() -> HistoryApp {
-        HistoryApp { view: View::default(), items: vec![("hello there".into(), "um hello there".into(), Instant::now())], hwnd: Window::default(), frame: 5, was_focused: false, copied: None, closing: false, height: 0.0, key: "Right Ctrl".into() }
+        HistoryApp { view: View::default(), items: vec![("hello there".into(), "um hello there".into(), SystemTime::now())], hwnd: Window::default(), frame: 5, was_focused: false, copied: None, closing: false, height: 0.0, key: "Right Ctrl".into() }
     }
 
     /// Runs one frame, returning the text drawn and whether the window asked to close.
@@ -335,6 +344,18 @@ mod tests {
         assert_eq!(ago(60), "1 min ago");
         assert_eq!(ago(3599), "59 min ago");
         assert_eq!(ago(7200), "2 h ago");
+        assert_eq!(ago(86_400 * 3), "3 d ago");
+    }
+
+    #[test]
+    fn a_long_history_is_laid_out_a_page_at_a_time_and_searched_whole() {
+        let ctx = egui::Context::default();
+        let items = (0..PAGE + 5).map(|i| (format!("said {i}."), String::new(), SystemTime::now())).collect();
+        let mut app = HistoryApp { items, ..app() };
+        assert_eq!(app.items.len(), PAGE + 5);
+        app.view.query = format!("said {}.", PAGE + 4);
+        frame(&ctx, &mut app, vec![]);
+        assert!(frame(&ctx, &mut app, vec![]).0.contains(&format!("said {}.", PAGE + 4)));
     }
 
     #[test]

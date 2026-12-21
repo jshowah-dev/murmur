@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use murmur_lib::{audio, cleanup, config, context, dictionary, history, model_fetch, notice, preview, rewrite, snippets, stt, update, vad};
+use murmur_lib::{audio, cleanup, config, context, dictionary, history, mcp, model_fetch, notice, preview, rewrite, snippets, stt, update, vad};
 mod about_ui;
 mod app;
 mod audio_out;

@@ -45,6 +45,8 @@ fn edited(text: &str, before: &Config, after: &Config) -> anyhow::Result<String>
     }
     setting!(live_preview, after.live_preview);
     setting!(message_bubbles, after.message_bubbles);
+    setting!(keep_history, after.keep_history);
+    setting!(spoken_lists, after.spoken_lists);
     setting!(spoken_commands, after.spoken_commands);
     setting!(drop_stutters, after.drop_stutters);
     setting!(self_corrections, after.self_corrections);
@@ -112,6 +114,8 @@ struct Settings {
     inputs: Vec<(String, String)>,
     test: Option<Test>,
     error: String,
+    /// The Claude Code command is on the clipboard.
+    copied: bool,
     result: Rc<RefCell<Option<Config>>>,
 }
 impl Settings {
@@ -205,6 +209,25 @@ impl Settings {
                         .color(MUTED),
                 );
                 ui.checkbox(&mut c.message_bubbles, "Show messages near the cursor");
+                ui.checkbox(&mut c.keep_history, "Keep history after Murmur quits");
+                ui.label(
+                    RichText::new("Saved on this computer. Turning it off deletes what was saved.")
+                        .color(MUTED),
+                );
+                if c.keep_history {
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy Claude Code command").clicked() {
+                            self.copied = crate::mcp::claude_code_command()
+                                .is_some_and(|cmd| crate::inject::set_clipboard_text(&cmd).is_ok());
+                        }
+                        let hint = if self.copied {
+                            "Copied. Paste it in a terminal."
+                        } else {
+                            "Lets Claude read your history."
+                        };
+                        ui.label(RichText::new(hint).color(MUTED));
+                    });
+                }
                 ui.separator();
                 ui.label(format!(
                     "Hold {} to dictate. Double-tap for hands-free.",
@@ -229,8 +252,9 @@ impl Settings {
                 );
                 ui.checkbox(
                     &mut c.format_by_context,
-                    "Format email greetings and sign-offs",
+                    "Format for email, chat and code apps",
                 );
+                ui.checkbox(&mut c.spoken_lists, "Turn spoken lists into bullets and numbers");
                 ui.checkbox(&mut c.screen_words, "Use names from the focused text field");
             }
             2 => self.audio(ui),
@@ -348,6 +372,7 @@ fn window(cfg: Config) -> Option<Config> {
                 inputs: audio::inputs(),
                 test: None,
                 error: String::new(),
+                copied: false,
                 result: output,
             }))
         }),
@@ -367,11 +392,12 @@ mod tests {
         let mut settings = Settings {
             window: Default::default(),
             raised: false,
-            cfg: Config::default(),
+            cfg: Config { keep_history: true, ..Config::default() },
             tab: 0,
             inputs: vec![(String::new(), "System default".into())],
             test: None,
             error: String::new(),
+            copied: false,
             result: Default::default(),
         };
         for tab in 0..4 {
@@ -405,6 +431,7 @@ mod tests {
         let cfg = Config::default();
         let next = Config {
             mute_output: false,
+            keep_history: true,
             microphone: "CoreAudio:usb".into(),
             ..cfg.clone()
         };
@@ -413,6 +440,7 @@ mod tests {
         assert!(output.contains("unknown = 42"));
         let parsed: Config = toml::from_str(&output).unwrap();
         assert_eq!(parsed.microphone, next.microphone);
+        assert!(parsed.keep_history);
         assert_eq!(parsed.symbols.get("dot").unwrap(), ".");
         assert!(edited("microphone = 'elsewhere'", &cfg, &next).is_err());
     }
