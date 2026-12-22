@@ -89,11 +89,10 @@ fn stutters(prev: &str, next: &str, opens: bool, dict: &Dictionary) -> bool {
     }
     let shared = p.chars().zip(n.chars()).take_while(|(a, b)| a == b).count();
     let (p_len, n_len) = (p.chars().count(), n.chars().count());
-    // cut off on two consonants, with the vowel between them lost: "undr understand", not "preset
-    // presentations"
-    let mut rest = n.chars().take(p_len + 1);
-    let clipped = p.chars().rev().take(2).all(is_consonant);
-    if p_len >= 4 && shared >= 3 && n_len > p_len + 1 && clipped && p.chars().all(|c| rest.any(|r| r == c)) {
+    // cut off with the vowel lost before its last letter: "undr understand", not "admins
+    // administrative"
+    let lost_vowel = n.chars().nth(shared).is_some_and(|c| !is_consonant(c)) && n.chars().nth(p_len) == p.chars().last() && !p.ends_with('s');
+    if p_len >= 4 && shared == p_len - 1 && n_len > p_len + 1 && lost_vowel && p.chars().rev().take(2).all(is_consonant) {
         return true;
     }
     shared >= 5 && p_len - shared == 1 && n_len > p_len && crate::phonetic::spelled_alike(&p, &n)
@@ -148,55 +147,51 @@ fn is_consonant(c: char) -> bool {
     c.is_ascii_lowercase() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u')
 }
 
-/// Words that lose the apostrophe before their "s": "What s the status".
-const TAKES_S: &[&str] = &["that", "what", "it", "he", "she", "there", "here", "where", "who", "how", "let"];
-/// Words with no possessive, so an "s" after one starts the next word: "the other s sessions", not
-/// "the user s settings".
-const NEVER_OWNS: &[&str] = &["a", "an", "the", "of", "to", "and", "or", "in", "on", "for", "with", "other", "these", "those", "will", "can", "be"];
+/// Words a verb follows, so a letter after one isn't a label: "need to d do".
+const BEFORE_VERB: &[&str] = &["to", "will", "can", "could", "would", "should", "must", "might", "be"];
+/// "What s the status", "that s not": the model lost the apostrophe. Only between these words, or
+/// "make sure that s stays" and "hit that s key" would get one too.
+const TAKES_S: &[&str] = &["that", "what", "it", "he", "she", "there", "here", "where", "who", "how"];
+const AFTER_S: &[&str] = &["the", "a", "an", "not", "my", "your", "our", "this", "going", "wrong", "next", "why", "how", "what", "because", "really", "fine", "good", "right", "all"];
 
 /// True when `tok`, a consonant on its own, is the start of `next` that didn't come out: "need to d
-/// do", "pri t prioritize", "can d can". It has to match what follows, or a label would go too
-/// ("press d", "k means").
+/// do", "the other s sessions", "can d can", "pri t prioritize". Anywhere else it may be a label or
+/// a lost apostrophe, and a sound left in is better than a word lost.
 fn cut_off_letter(tok: &str, prev: &str, next: &str) -> bool {
-    let single = |t: &str| t.chars().count() == 1;
-    let amount = prev.ends_with(|c: char| c.is_ascii_digit()) || number(prev).is_some() || matches!(prev, "hundred" | "thousand" | "million" | "billion");
-    // "5 p m", "f t p", "twenty-five m"
-    if single(prev) || single(next) || amount {
-        return false;
-    }
-    // "can t tell", "they d do", "the user s settings": an apostrophe the model lost
-    let contracts = match tok {
-        "t" => prev.ends_with('n'),
-        "d" | "m" => PEOPLE.contains(&prev) || TAKES_S.contains(&prev),
-        "s" => !NEVER_OWNS.contains(&prev),
-        _ => false,
-    };
-    let interrupted = prev == next && HELPERS.contains(&prev) || prev.len() > 2 && next.len() > prev.len() && next.starts_with(prev) && !crate::phonetic::is_common(prev);
-    !contracts && (next.starts_with(tok) || interrupted)
+    let restarts = next.len() > 1 && next.starts_with(tok);
+    let before_verb = BEFORE_VERB.contains(&prev) && (restarts || prev == next && prev != "to" && prev != "be");
+    let before_noun = tok == "s" && matches!(prev, "of" | "other") && restarts;
+    let inside = prev.len() > 2 && next.len() > prev.len() && next.starts_with(prev) && !crate::phonetic::is_common(prev);
+    // "can t tell"
+    (before_verb || before_noun || inside) && !(tok == "t" && prev.ends_with('n'))
 }
 
 /// Drops the letters `cut_off_letter` finds, and puts back the apostrophe in "What s the status".
-/// Letters in a dictionary term or a snippet trigger ("c corp") stay.
-fn drop_cut_offs(text: &str, dict: &Dictionary, snippets: &Snippets) -> String {
+/// Letters in a dictionary term or a snippet trigger ("c corp"), and before a spoken symbol ("d dot
+/// rs"), stay.
+fn drop_cut_offs(text: &str, dict: &Dictionary, snippets: &Snippets, cfg: &Config) -> String {
     let tokens: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
     let spelled = |t: &str| {
         let terms = dict.terms.iter().flat_map(|d| d.spoken.iter().chain([&d.written]));
         terms.chain(snippets.snippets.iter().map(|s| &s.trigger)).any(|s| s.split_whitespace().any(|w| w.eq_ignore_ascii_case(t)))
     };
+    let symbol = |t: &str| PUNCTUATION.iter().any(|(words, _)| words[0] == t) || cfg.symbols.keys().any(|s| s.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case(t)));
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut changed = false;
     for (i, tok) in tokens.iter().enumerate() {
-        let next = tokens.get(i + 1).map(|n| bare(n)).unwrap_or_default();
-        let letter = tok.len() == 1 && tok.chars().all(is_consonant) && !next.is_empty();
+        let letter = tok.len() == 1 && tok.chars().all(is_consonant);
+        let next = tokens.get(i + 1).filter(|n| letter && n.starts_with(char::is_alphanumeric)).map(|n| bare(n)).unwrap_or_default();
+        let asked = out.len().checked_sub(2).is_some_and(|k| HELPERS.contains(&bare(&out[k]).as_str()));
         // said on from the word before, with no pause
-        if let Some(prev) = out.last_mut().filter(|p| letter && p.ends_with(char::is_alphanumeric)) {
+        if let Some(prev) = out.last_mut().filter(|p| !next.is_empty() && p.ends_with(char::is_alphanumeric)) {
             let word = bare(prev);
-            if *tok == "s" && TAKES_S.contains(&word.as_str()) {
+            if *tok == "s" && !asked && TAKES_S.contains(&word.as_str()) && AFTER_S.contains(&next.as_str()) {
                 prev.push_str("'s");
                 changed = true;
                 continue;
             }
-            if cut_off_letter(tok, &word, &next) && !spelled(tok) {
+            // "Will s settings": a name
+            if cut_off_letter(tok, prev, &next) && !symbol(&next) && !spelled(tok) {
                 changed = true;
                 continue;
             }
@@ -207,26 +202,34 @@ fn drop_cut_offs(text: &str, dict: &Dictionary, snippets: &Snippets) -> String {
     if changed { out.join(" ") } else { text.to_string() }
 }
 
+/// Words that open a saying with the same words twice: "What stays in Vegas stays in Vegas", "if we
+/// win we win".
+const TWICE_AFTER: &[&str] = &[
+    "what", "whatever", "who", "whoever", "where", "wherever", "when", "whenever", "how", "however", "which", "whichever", "why", "if", "once", "that", "as",
+    "while", "because", "unless", "until", "since",
+];
+
 /// A phrase started again keeps the second go: "will you will you also", "find a PR can you find a
-/// PR that". Said on purpose, it stays: "If you know you know", "up and down up and down".
+/// PR that". It has to go on from there: said on purpose, a repeat ends the clause ("I get it I get
+/// it."), follows a word like "if", or has a rhythm ("up and down up and down").
 fn drop_restarts(text: &str) -> String {
     let mut tokens: Vec<String> = text.split(' ').filter(|t| !t.is_empty()).map(String::from).collect();
     let before = tokens.len();
     let mut i = 0;
     while i < tokens.len() {
         let restart = (2..=6).rev().find(|&k| {
-            let Some(both) = tokens.get(i..i + 2 * k) else { return false };
-            // no pause anywhere in it, though the second go may end the sentence
-            let unbroken = both[..2 * k - 1].iter().all(|t| t.starts_with(char::is_alphanumeric) && t.ends_with(char::is_alphanumeric));
+            let Some(both) = tokens.get(i..i + 2 * k).filter(|_| i + 2 * k < tokens.len()) else { return false };
+            let unbroken = both.iter().all(|t| t.starts_with(char::is_alphanumeric) && t.ends_with(char::is_alphanumeric));
             if !unbroken || !(0..k).all(|n| bare(&both[n]) == bare(&both[k + n])) {
                 return false;
             }
             let words: Vec<String> = both[..k].iter().map(|t| bare(t)).collect();
             let counted = words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()) || NUMBER_WORDS.contains(&w.as_str()));
             // "years and years and", "up and down up and down"
-            let rhythm = !(1..k).all(|p| words[p..] != words[..k - p]) || k <= 3 && words.iter().any(|w| w == "and");
-            let opens = HELPERS.contains(&words[0].as_str()) || PEOPLE.contains(&words[0].as_str()) && !matches!(words[1].as_str(), "know" | "do" | "will");
-            !counted && !rhythm && (k > 2 || opens)
+            let rhythm = !(1..k).all(|p| words[p..] != words[..k - p]) || words.iter().any(|w| w == "and");
+            let opens = HELPERS.contains(&words[0].as_str()) || PEOPLE.contains(&words[0].as_str()) && !matches!(words[1].as_str(), "know" | "do" | "will" | "said");
+            let saying = i > 0 && TWICE_AFTER.contains(&bare(&tokens[i - 1]).as_str());
+            !counted && !rhythm && !saying && (k > 2 || opens)
         });
         match restart {
             Some(k) => {
@@ -1370,7 +1373,7 @@ pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg
     // after the fillers, so "the, um, the" is seen as a repeat
     if cfg.drop_stutters {
         // the cut-off sounds first: "can d can" is a repeat once the "d" is gone
-        s = drop_restarts(&drop_stutters(&drop_cut_offs(&s, dict, snippets), dict));
+        s = drop_restarts(&drop_stutters(&drop_cut_offs(&s, dict, snippets, cfg), dict));
     }
     if cfg.self_corrections {
         s = drop_self_corrections(&s);
@@ -1580,10 +1583,49 @@ mod tests {
             "If you know you know.",
             "It moves up and down up and down.",
             "I try and I try and I try.",
+            // found by the second review
+            "Pick plan b (backup).",
+            "Press c \"copy\" to go on.",
+            "The problem is x is null.",
+            "Jeff d do it anyway.",
+            "Nobody d dare try that.",
+            "Will s settings are saved.",
+            "It is zero m meters wide.",
+            "Install the c compiler.",
+            "Press d down to scroll.",
+            "Can it s still run?",
+            "Did he s say anything?",
+            "Who s should we ask?",
+            "Make sure that s stays on the Mac.",
+            "Tell me what s settings we need.",
+            "Spell it s m i t h.",
+            "Hit that s key.",
+            "What is done is done?",
+            "Whatever will be will be.",
+            "What stays in Vegas stays in Vegas.",
+            "What stays in Vegas stays in Vegas and that is final.",
+            "Anything that can go wrong can go wrong.",
+            "Whoever breaks the build breaks the build for everyone.",
+            "If we win we win and that is it.",
+            "When you are ready you are ready.",
+            "We go over and over again over and over again.",
+            "I get it I get it.",
+            "He said he said no.",
+            "We scheduled the insect inspection.",
+            "Give admins administrative access.",
+            "The props proposal looks good.",
+            "Give sales reps repository access.",
+            "Check the perms permission error.",
+            "We hit record highs, highest in years.",
         ] {
             assert_eq!(clean(same, &d, &none, &c), same);
         }
         for (said, want) in [
+            ("Open src slash d dot rs.", "Open src/d.rs."),
+            ("Copy it to d dot rs.", "Copy it to d.rs."),
+            ("Change it to c comma then v.", "Change it to c, then v."),
+            ("Use open paren c close paren.", "Use (c)."),
+            ("Open that s dot rs.", "Open that s.rs."),
             ("Open src slash c dot rs.", "Open src/c.rs."),
             ("Type symbol dash v now.", "Type -v now."),
             ("Use open paren x close paren.", "Use (x)."),
