@@ -1,7 +1,7 @@
-//! Optional local AI pass behind an OpenAI-style endpoint (Ollama by default) that polishes
-//! multi-word dictations for misplaced punctuation/sentence splits, context-dependent "1" vs "one",
-//! sound-alike ASR mistakes ("QA bill" -> "QA build", "finance rolls" -> "finance roles"), and
-//! loose spoken self-corrections ("ship it today, sorry, ship it Friday after QA signs off").
+//! Optional local AI pass behind an OpenAI-style endpoint (Ollama by default) for loose spoken
+//! self-corrections ("ship it today, sorry, ship it Friday after QA signs off"). Nothing else waits
+//! for it. In those dictations it may also fix punctuation, "1" vs "one", and sound-alike ASR
+//! mistakes ("QA bill" -> "QA build").
 //! A strict diff-based validator guarantees it never adds words, paraphrases, drops content
 //! without a self-correction marker, or answers/follows instructions inside the transcript;
 //! anything rejected or past the timeout falls back silently to the deterministic rules' text.
@@ -13,11 +13,6 @@ use std::time::Duration;
 
 /// How long a dictation waits for the model before pasting the rules' text.
 const TIMEOUT: Duration = Duration::from_millis(2500);
-
-/// Multi-word dictations in this length window get guarded polish; shorter acks ("Yes.") stay at
-/// 0 ms and very long paragraphs avoid timing out while regenerating every token.
-const POLISH_MIN_WORDS: usize = 4;
-const POLISH_MAX_WORDS: usize = 55;
 
 /// Phrases that take back what came before when they open a clause.
 const MARKERS: &[&[&str]] = &[
@@ -136,14 +131,10 @@ pub fn has_correction_marker(text: &str) -> bool {
     })
 }
 
-/// True when `text` should be sent to the local AI pass: either a self-correction marker opened a
-/// clause, or it's a multi-word dictation inside the latency window.
-pub fn wants_rewrite(text: &str) -> bool {
-    if has_correction_marker(text) {
-        return true;
-    }
-    let n = words(text).len();
-    (POLISH_MIN_WORDS..=POLISH_MAX_WORDS).contains(&n)
+/// True when `text` should wait for the local AI pass: it takes back something said out loud, which
+/// the rules can't always untangle.
+fn wants_rewrite(cfg: &Config, text: &str) -> bool {
+    cfg.rewrite && has_correction_marker(text)
 }
 
 fn is_homophone_pair(a: &str, b: &str) -> bool {
@@ -392,7 +383,7 @@ pub fn edit(cfg: &Config, instruction: &str, text: &str, keep: &[String]) -> any
 
 /// `text` polished by the local AI model when enabled and eligible, else `None`. Never logs the text.
 pub fn rewrite(cfg: &Config, text: &str) -> Option<String> {
-    if !cfg.rewrite || !wants_rewrite(text) {
+    if !wants_rewrite(cfg, text) {
         return None;
     }
     let max_tokens = (words(text).len() as u32 * 2 + 24).clamp(64, 300);
@@ -427,16 +418,18 @@ mod tests {
         assert!(!has_correction_marker("There is no wait time."));
     }
 
+    /// Run on everything, it held each dictation up about a second and changed one in nine
+    /// (Jeff, 2026-12-21).
     #[test]
-    fn multi_word_dictations_enter_guarded_polish_while_short_acks_skip_it() {
-        assert!(!wants_rewrite("Yes."));
-        assert!(!wants_rewrite("Sounds good."));
-        assert!(!wants_rewrite("Start BAJ-208."));
-        assert!(wants_rewrite("Let's move the existing credentials for now. As step 1,"));
-        assert!(wants_rewrite("Check the QA bill and finance rolls."));
-        // Self-corrections still enter even if longer than POLISH_MAX_WORDS.
-        let long = format!("{}. Actually, keep it short.", "word ".repeat(70).trim());
-        assert!(wants_rewrite(&long));
+    fn only_a_spoken_correction_waits_for_the_model() {
+        let on = Config { rewrite: true, rewrite_url: "http://127.0.0.1:9/v1".into(), ..Default::default() };
+        for no in ["Yes.", "Let's fix them one at a time.", "Check the QA bill and finance rolls.", "I actually like it."] {
+            assert!(!wants_rewrite(&on, no), "{no}");
+        }
+        for yes in ["Let's meet Tuesday, no wait, Wednesday at noon.", "Ship it today, sorry, ship it Friday."] {
+            assert!(wants_rewrite(&on, yes), "{yes}");
+            assert!(!wants_rewrite(&Config::default(), yes), "off");
+        }
     }
 
     #[test]
@@ -640,12 +633,8 @@ mod tests {
         let _ = post(&cfg, request_body(&cfg.rewrite_model, "Hello.", 1), EDIT_TIMEOUT).expect("ollama running");
         let cases = [
             (
-                "So do we need a QA bill now or can we let new issues get...",
-                "QA build",
-            ),
-            (
-                "Those finance rolls or the finance tabs should generally be locked down.",
-                "finance roles",
+                "Check the QA bill today, sorry, tomorrow.",
+                "tomorrow",
             ),
             (
                 "Let's meet Tuesday, no wait, Wednesday at noon.",

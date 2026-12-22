@@ -63,7 +63,7 @@ pub struct Config {
     pub screen_words: bool,
     /// Let a local AI model untangle self-corrections the rules can't ("ship it today, sorry,
     /// Friday after QA signs off"). Runs only when a correction word opens a clause, gives up after
-    /// 1.5 s, and is never allowed to add a word. Needs Ollama (or another OpenAI-style server).
+    /// 2.5 s, and is never allowed to add a word. Needs Ollama (or another OpenAI-style server).
     pub rewrite: bool,
     /// The OpenAI-style endpoint the rewrite talks to.
     pub rewrite_url: String,

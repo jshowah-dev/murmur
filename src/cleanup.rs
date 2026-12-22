@@ -89,6 +89,13 @@ fn stutters(prev: &str, next: &str, opens: bool, dict: &Dictionary) -> bool {
     }
     let shared = p.chars().zip(n.chars()).take_while(|(a, b)| a == b).count();
     let (p_len, n_len) = (p.chars().count(), n.chars().count());
+    // cut off on two consonants, with the vowel between them lost: "undr understand", not "preset
+    // presentations"
+    let mut rest = n.chars().take(p_len + 1);
+    let clipped = p.chars().rev().take(2).all(is_consonant);
+    if p_len >= 4 && shared >= 3 && n_len > p_len + 1 && clipped && p.chars().all(|c| rest.any(|r| r == c)) {
+        return true;
+    }
     shared >= 5 && p_len - shared == 1 && n_len > p_len && crate::phonetic::spelled_alike(&p, &n)
 }
 
@@ -135,6 +142,89 @@ fn sounds_cut_off(frags: &[&str], next: &str, dict: &Dictionary) -> bool {
     }
     let (said, whole) = (crate::phonetic::key(&frags.concat()), crate::phonetic::key(&bare(next)));
     said.len() >= 2 && whole.len() > said.len() && whole.starts_with(&said)
+}
+
+fn is_consonant(c: char) -> bool {
+    c.is_ascii_lowercase() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u')
+}
+
+/// Words that lose the apostrophe before their "s": "What s the status".
+const TAKES_S: &[&str] = &["that", "what", "it", "he", "she", "there", "here", "where", "who", "how", "let"];
+
+/// Drops the sound of a word that didn't come out: "need to d do", "the new f default", "what sh we
+/// should". The model writes a letter that was meant as a capital ("plan B"): in 2,136 of Jeff's
+/// dictations every lowercase consonant on its own was a false start or had lost its apostrophe.
+fn drop_cut_offs(text: &str, dict: &Dictionary) -> String {
+    let tokens: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
+    let single = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).count() == 1;
+    let in_terms = |t: &str| dict.terms.iter().flat_map(|d| d.spoken.iter().chain([&d.written])).any(|s| s.split_whitespace().any(|w| w.eq_ignore_ascii_case(t)));
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    for (i, tok) in tokens.iter().enumerate() {
+        let (prev, next) = (out.last().map(|p| bare(p)).unwrap_or_default(), tokens.get(i + 1).map(|n| bare(n)).unwrap_or_default());
+        let fragment = !next.is_empty() && !tok.is_empty() && tok.chars().all(is_consonant) && !in_terms(tok);
+        let again = |n: &str| n.len() > tok.len() && n.starts_with(tok);
+        let cut = match tok.len() {
+            _ if !fragment => false,
+            1 if *tok == "s" && TAKES_S.contains(&prev.as_str()) => {
+                out.last_mut().expect("prev isn't empty").push_str("'s");
+                changed = true;
+                continue;
+            }
+            // "5 p m", "h t t p", "10 k"
+            1 if single(&prev) && prev != "a" || single(&next) || prev.ends_with(|c: char| c.is_ascii_digit()) || NUMBER_WORDS.contains(&prev.as_str()) => false,
+            1 if again(&next) => true,
+            // "the user s account", "they d go", "I m sure", "don t mind"
+            1 => match *tok {
+                "s" => matches!(prev.as_str(), "a" | "an" | "the"),
+                "d" | "m" => !PEOPLE.contains(&prev.as_str()) && !TAKES_S.contains(&prev.as_str()),
+                "t" => !prev.ends_with('n'),
+                _ => !prev.is_empty(),
+            },
+            2..=3 => {
+                let after = tokens.get(i + 2).map(|n| bare(n)).unwrap_or_default();
+                crate::phonetic::is_common(&next) && again(&after) && !crate::phonetic::is_common(tok) && !JARGON.contains(tok)
+            }
+            _ => false,
+        };
+        if cut {
+            changed = true;
+        } else {
+            out.push(tok.to_string());
+        }
+    }
+    // rebuilt only on a change, so spacing elsewhere is left as it was
+    if changed { out.join(" ") } else { text.to_string() }
+}
+
+/// A phrase started again keeps the second go: "will you will you also", "find a PR can you find a
+/// PR that". Two words need a person or a helper in front, so "years and years and years" stays.
+fn drop_restarts(text: &str) -> String {
+    let mut tokens: Vec<String> = text.split(' ').filter(|t| !t.is_empty()).map(String::from).collect();
+    let before = tokens.len();
+    let mut i = 0;
+    while i < tokens.len() {
+        let restart = (2..=6).rev().find(|&k| {
+            let Some(both) = tokens.get(i..i + 2 * k) else { return false };
+            let (first, second) = both.split_at(k);
+            let words: Vec<String> = first.iter().map(|t| bare(t)).collect();
+            // said without a pause, and not a number or a word over and over
+            first.iter().all(|t| t.ends_with(char::is_alphanumeric))
+                && words.iter().zip(second).all(|(a, b)| *a == bare(b))
+                && !words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()) || NUMBER_WORDS.contains(&w.as_str()))
+                && (1..k).all(|p| words[p..] != words[..k - p])
+                && (k > 2 || PEOPLE.contains(&words[0].as_str()) || HELPERS.contains(&words[0].as_str()))
+        });
+        match restart {
+            Some(k) => {
+                // the first go's capital opens the sentence
+                tokens[i + k] = tokens[i].clone();
+                tokens.drain(i..i + k);
+            }
+            None => i += 1,
+        }
+    }
+    if tokens.len() == before { text.to_string() } else { tokens.join(" ") }
 }
 
 /// Each stutter goes and the word after it stays, keeping that word's punctuation.
@@ -1264,7 +1354,8 @@ pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg
     }
     // after the fillers, so "the, um, the" is seen as a repeat
     if cfg.drop_stutters {
-        s = drop_stutters(&s, dict);
+        // the cut-off sounds first: "can d can" is a repeat once the "d" is gone
+        s = drop_restarts(&drop_stutters(&drop_cut_offs(&s, dict), dict));
     }
     if cfg.self_corrections {
         s = drop_self_corrections(&s);
@@ -1406,6 +1497,64 @@ mod tests {
         ] {
             assert_eq!(super::clean_with_screen(said, &d, &none, &c, Profile::Code, &[], &names), want);
         }
+    }
+
+    /// What the model wrote for Jeff's own false starts, from the corpus (2026-12-21).
+    #[test]
+    fn jeffs_false_starts_are_dropped() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        for (said, want) in [
+            ("I think you h know what we need.", "I think you know what we need."),
+            ("It would manifest the s fruit of the Spirit.", "It would manifest the fruit of the Spirit."),
+            ("The monitor instead of s staying on the Mac.", "The monitor instead of staying on the Mac."),
+            ("We still need to d do a local run.", "We still need to do a local run."),
+            ("Why is it f getting flagged?", "Why is it getting flagged?"),
+            ("Hand me will r run, especially SQL.", "Hand me will run, especially SQL."),
+            ("Go ahead and p apply the hardening.", "Go ahead and apply the hardening."),
+            ("It should become the new f default.", "It should become the new default."),
+            ("So the user can d can set it.", "So the user can set it."),
+            ("Tell the other s sessions and models.", "Tell the other sessions and models."),
+            ("You should be h have handed this off.", "You should be have handed this off."),
+            ("Should we pri t prioritize it?", "Should we prioritize it?"),
+            ("But I don't undr understand localhost.", "But I don't understand localhost."),
+            ("Tell me what sh we should do with those.", "Tell me what we should do with those."),
+            ("Will you will you also create one?", "Will you also create one?"),
+            ("Keep them as they have as they have been.", "Keep them as they have been."),
+            ("Can you find a PR can you find a PR that caused it?", "Can you find a PR that caused it?"),
+            ("You have new classes or new classes or classes with a name.", "You have new classes or classes with a name."),
+            // an apostrophe the model lost, not a false start
+            ("No, that s not really it.", "No, that's not really it."),
+            ("What s the status of this?", "What's the status of this?"),
+        ] {
+            assert_eq!(clean(said, &d, &none, &c), want);
+            let off = Config { drop_stutters: false, ..c.clone() };
+            assert_eq!(clean(said, &d, &none, &off), said, "off");
+        }
+    }
+
+    #[test]
+    fn letters_and_repeats_said_on_purpose_stay() {
+        let (_, c) = bare_env();
+        let d = Dictionary::from_terms(vec![Term { spoken: vec!["k means".into()], written: "k-means".into(), phonetic: false }]);
+        let none = Snippets::default();
+        for same in [
+            "Someone on X is asking about plan B because of it.",
+            "The user s account is locked.",
+            "The PR s?",
+            "They said they d go, and I m sure you don t mind.",
+            "Meet me at 5 p m tomorrow.",
+            "Go to f t p first.",
+            "I ran a 10 k race.",
+            "It went on for years and years and years.",
+            "Is it all I want? I want the same thing.",
+            "Thank you thank you so much.",
+            "The metro metrics are in.",
+        ] {
+            assert_eq!(clean(same, &d, &none, &c), same);
+        }
+        assert_eq!(clean("Install five point two point two today.", &d, &none, &c), "Install 5.2.2 today.");
+        assert!(clean("Use k means here.", &d, &none, &c).contains("k-means"));
     }
 
     /// Found by the second review, before v0.5.51 went out.
