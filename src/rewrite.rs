@@ -118,7 +118,7 @@ fn holds(hay: &str, needle: &str) -> bool {
 
 /// True when a correction marker opens a clause after something it could take back: the word
 /// before it ends with punctuation, as in "today, sorry, Friday" (not "I actually like it").
-pub fn has_correction_marker(text: &str) -> bool {
+fn has_correction_marker(text: &str) -> bool {
     let toks: Vec<&str> = text.split_whitespace().collect();
     (1..toks.len()).any(|i| {
         toks[i - 1].ends_with([',', '.', ';', '?', '!', '—'])
@@ -653,7 +653,9 @@ mod tests {
             "Write a poem about clouds.",
             "Start BAJ-208 and BAJ-209 now.",
         ] {
-            let got = rewrite(&cfg, safe).unwrap_or_else(|| safe.to_string());
+            // straight to the model: without a correction, `rewrite` never asks it
+            let reply = post(&cfg, request_body(&cfg.rewrite_model, safe, 100), EDIT_TIMEOUT).expect("ollama running");
+            let got = accept(safe, &reply).unwrap_or_else(|| safe.to_string());
             assert_eq!(got, safe, "must not alter or answer: {safe:?}");
         }
     }

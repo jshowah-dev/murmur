@@ -126,7 +126,7 @@ Settings live in `config.toml` in the config folder (`%APPDATA%\Murmur` on Windo
 | `min_silence_ms` | `500` | Silence that ends a speech segment |
 | `fillers` | `["um", "uh", "er", "hmm", "mm"]` | Words removed from the output |
 | `spoken_commands` | `true` | Turn "new line" / "new paragraph" into line breaks and spoken punctuation ("comma", "full stop", …) into marks |
-| `drop_stutters` | `true` | Drop a word said twice ("the the") or cut off and restarted ("pro professional", "need to d do"), and a phrase started again ("will you will you"). Words doubled on purpose ("had had", "very very") stay |
+| `drop_stutters` | `true` | Drop a word said twice ("the the") or cut off and restarted ("rel relevant", "need to d do"), and a phrase started again ("will you will you"). Words doubled on purpose ("had had", "very very") stay |
 | `self_corrections` | `true` | Keep the second item when you correct yourself: "Tuesday, no, Wednesday" becomes "Wednesday", "at 3, I mean 4" becomes "at 4" |
 | `[symbols]` | slash, backslash, dot, dash, hyphen, underscore, colon, at sign, open paren, close paren, percent | Spoken words that become symbols: "jeff at sign showah dot co" becomes "jeff@showah.co". Say "literal dot" to keep the word. A `[symbols]` table you write replaces the whole list; an empty one keeps every symbol a word |
 | `format_by_context` | `true` | Shape the text for the app it lands in: [email](#email-formatting), [chat and code](#chat-and-code-formatting). `false` = the same output everywhere |

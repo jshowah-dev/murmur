@@ -17,7 +17,8 @@ pub struct Config {
     pub min_silence_ms: u32,
     pub fillers: Vec<String>,
     pub spoken_commands: bool,
-    /// Drop stutters: a word said twice ("the the") and a word cut off and restarted ("rel relevant").
+    /// Drop stutters: a word said twice ("the the"), a word cut off and restarted ("rel relevant",
+    /// "need to d do") and a phrase started again ("will you will you").
     pub drop_stutters: bool,
     /// Keep the second of two like items with a marker between them: "Tuesday, no, Wednesday",
     /// "at 3, I mean 4".

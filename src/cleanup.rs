@@ -150,55 +150,65 @@ fn is_consonant(c: char) -> bool {
 
 /// Words that lose the apostrophe before their "s": "What s the status".
 const TAKES_S: &[&str] = &["that", "what", "it", "he", "she", "there", "here", "where", "who", "how", "let"];
+/// Words with no possessive, so an "s" after one starts the next word: "the other s sessions", not
+/// "the user s settings".
+const NEVER_OWNS: &[&str] = &["a", "an", "the", "of", "to", "and", "or", "in", "on", "for", "with", "other", "these", "those", "will", "can", "be"];
 
-/// Drops the sound of a word that didn't come out: "need to d do", "the new f default", "what sh we
-/// should". The model writes a letter that was meant as a capital ("plan B"): in 2,136 of Jeff's
-/// dictations every lowercase consonant on its own was a false start or had lost its apostrophe.
-fn drop_cut_offs(text: &str, dict: &Dictionary) -> String {
+/// True when `tok`, a consonant on its own, is the start of `next` that didn't come out: "need to d
+/// do", "pri t prioritize", "can d can". It has to match what follows, or a label would go too
+/// ("press d", "k means").
+fn cut_off_letter(tok: &str, prev: &str, next: &str) -> bool {
+    let single = |t: &str| t.chars().count() == 1;
+    let amount = prev.ends_with(|c: char| c.is_ascii_digit()) || number(prev).is_some() || matches!(prev, "hundred" | "thousand" | "million" | "billion");
+    // "5 p m", "f t p", "twenty-five m"
+    if single(prev) || single(next) || amount {
+        return false;
+    }
+    // "can t tell", "they d do", "the user s settings": an apostrophe the model lost
+    let contracts = match tok {
+        "t" => prev.ends_with('n'),
+        "d" | "m" => PEOPLE.contains(&prev) || TAKES_S.contains(&prev),
+        "s" => !NEVER_OWNS.contains(&prev),
+        _ => false,
+    };
+    let interrupted = prev == next && HELPERS.contains(&prev) || prev.len() > 2 && next.len() > prev.len() && next.starts_with(prev) && !crate::phonetic::is_common(prev);
+    !contracts && (next.starts_with(tok) || interrupted)
+}
+
+/// Drops the letters `cut_off_letter` finds, and puts back the apostrophe in "What s the status".
+/// Letters in a dictionary term or a snippet trigger ("c corp") stay.
+fn drop_cut_offs(text: &str, dict: &Dictionary, snippets: &Snippets) -> String {
     let tokens: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
-    let single = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).count() == 1;
-    let in_terms = |t: &str| dict.terms.iter().flat_map(|d| d.spoken.iter().chain([&d.written])).any(|s| s.split_whitespace().any(|w| w.eq_ignore_ascii_case(t)));
+    let spelled = |t: &str| {
+        let terms = dict.terms.iter().flat_map(|d| d.spoken.iter().chain([&d.written]));
+        terms.chain(snippets.snippets.iter().map(|s| &s.trigger)).any(|s| s.split_whitespace().any(|w| w.eq_ignore_ascii_case(t)))
+    };
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut changed = false;
     for (i, tok) in tokens.iter().enumerate() {
-        let (prev, next) = (out.last().map(|p| bare(p)).unwrap_or_default(), tokens.get(i + 1).map(|n| bare(n)).unwrap_or_default());
-        let fragment = !next.is_empty() && !tok.is_empty() && tok.chars().all(is_consonant) && !in_terms(tok);
-        let again = |n: &str| n.len() > tok.len() && n.starts_with(tok);
-        let cut = match tok.len() {
-            _ if !fragment => false,
-            1 if *tok == "s" && TAKES_S.contains(&prev.as_str()) => {
-                out.last_mut().expect("prev isn't empty").push_str("'s");
+        let next = tokens.get(i + 1).map(|n| bare(n)).unwrap_or_default();
+        let letter = tok.len() == 1 && tok.chars().all(is_consonant) && !next.is_empty();
+        // said on from the word before, with no pause
+        if let Some(prev) = out.last_mut().filter(|p| letter && p.ends_with(char::is_alphanumeric)) {
+            let word = bare(prev);
+            if *tok == "s" && TAKES_S.contains(&word.as_str()) {
+                prev.push_str("'s");
                 changed = true;
                 continue;
             }
-            // "5 p m", "h t t p", "10 k"
-            1 if single(&prev) && prev != "a" || single(&next) || prev.ends_with(|c: char| c.is_ascii_digit()) || NUMBER_WORDS.contains(&prev.as_str()) => false,
-            1 if again(&next) => true,
-            // "the user s account", "they d go", "I m sure", "don t mind"
-            1 => match *tok {
-                "s" => matches!(prev.as_str(), "a" | "an" | "the"),
-                "d" | "m" => !PEOPLE.contains(&prev.as_str()) && !TAKES_S.contains(&prev.as_str()),
-                "t" => !prev.ends_with('n'),
-                _ => !prev.is_empty(),
-            },
-            2..=3 => {
-                let after = tokens.get(i + 2).map(|n| bare(n)).unwrap_or_default();
-                crate::phonetic::is_common(&next) && again(&after) && !crate::phonetic::is_common(tok) && !JARGON.contains(tok)
+            if cut_off_letter(tok, &word, &next) && !spelled(tok) {
+                changed = true;
+                continue;
             }
-            _ => false,
-        };
-        if cut {
-            changed = true;
-        } else {
-            out.push(tok.to_string());
         }
+        out.push(tok.to_string());
     }
     // rebuilt only on a change, so spacing elsewhere is left as it was
     if changed { out.join(" ") } else { text.to_string() }
 }
 
 /// A phrase started again keeps the second go: "will you will you also", "find a PR can you find a
-/// PR that". Two words need a person or a helper in front, so "years and years and years" stays.
+/// PR that". Said on purpose, it stays: "If you know you know", "up and down up and down".
 fn drop_restarts(text: &str) -> String {
     let mut tokens: Vec<String> = text.split(' ').filter(|t| !t.is_empty()).map(String::from).collect();
     let before = tokens.len();
@@ -206,19 +216,24 @@ fn drop_restarts(text: &str) -> String {
     while i < tokens.len() {
         let restart = (2..=6).rev().find(|&k| {
             let Some(both) = tokens.get(i..i + 2 * k) else { return false };
-            let (first, second) = both.split_at(k);
-            let words: Vec<String> = first.iter().map(|t| bare(t)).collect();
-            // said without a pause, and not a number or a word over and over
-            first.iter().all(|t| t.ends_with(char::is_alphanumeric))
-                && words.iter().zip(second).all(|(a, b)| *a == bare(b))
-                && !words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()) || NUMBER_WORDS.contains(&w.as_str()))
-                && (1..k).all(|p| words[p..] != words[..k - p])
-                && (k > 2 || PEOPLE.contains(&words[0].as_str()) || HELPERS.contains(&words[0].as_str()))
+            // no pause anywhere in it, though the second go may end the sentence
+            let unbroken = both[..2 * k - 1].iter().all(|t| t.starts_with(char::is_alphanumeric) && t.ends_with(char::is_alphanumeric));
+            if !unbroken || !(0..k).all(|n| bare(&both[n]) == bare(&both[k + n])) {
+                return false;
+            }
+            let words: Vec<String> = both[..k].iter().map(|t| bare(t)).collect();
+            let counted = words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()) || NUMBER_WORDS.contains(&w.as_str()));
+            // "years and years and", "up and down up and down"
+            let rhythm = !(1..k).all(|p| words[p..] != words[..k - p]) || k <= 3 && words.iter().any(|w| w == "and");
+            let opens = HELPERS.contains(&words[0].as_str()) || PEOPLE.contains(&words[0].as_str()) && !matches!(words[1].as_str(), "know" | "do" | "will");
+            !counted && !rhythm && (k > 2 || opens)
         });
         match restart {
             Some(k) => {
                 // the first go's capital opens the sentence
-                tokens[i + k] = tokens[i].clone();
+                if tokens[i].starts_with(char::is_uppercase) {
+                    tokens[i + k] = crate::lists::capitalise(&tokens[i + k], true);
+                }
                 tokens.drain(i..i + k);
             }
             None => i += 1,
@@ -1355,7 +1370,7 @@ pub fn clean_with_screen(text: &str, dict: &Dictionary, snippets: &Snippets, cfg
     // after the fillers, so "the, um, the" is seen as a repeat
     if cfg.drop_stutters {
         // the cut-off sounds first: "can d can" is a repeat once the "d" is gone
-        s = drop_restarts(&drop_stutters(&drop_cut_offs(&s, dict), dict));
+        s = drop_restarts(&drop_stutters(&drop_cut_offs(&s, dict, snippets), dict));
     }
     if cfg.self_corrections {
         s = drop_self_corrections(&s);
@@ -1505,20 +1520,14 @@ mod tests {
         let (d, c) = bare_env();
         let none = Snippets::default();
         for (said, want) in [
-            ("I think you h know what we need.", "I think you know what we need."),
-            ("It would manifest the s fruit of the Spirit.", "It would manifest the fruit of the Spirit."),
             ("The monitor instead of s staying on the Mac.", "The monitor instead of staying on the Mac."),
             ("We still need to d do a local run.", "We still need to do a local run."),
-            ("Why is it f getting flagged?", "Why is it getting flagged?"),
             ("Hand me will r run, especially SQL.", "Hand me will run, especially SQL."),
-            ("Go ahead and p apply the hardening.", "Go ahead and apply the hardening."),
-            ("It should become the new f default.", "It should become the new default."),
             ("So the user can d can set it.", "So the user can set it."),
             ("Tell the other s sessions and models.", "Tell the other sessions and models."),
             ("You should be h have handed this off.", "You should be have handed this off."),
             ("Should we pri t prioritize it?", "Should we prioritize it?"),
             ("But I don't undr understand localhost.", "But I don't understand localhost."),
-            ("Tell me what sh we should do with those.", "Tell me what we should do with those."),
             ("Will you will you also create one?", "Will you also create one?"),
             ("Keep them as they have as they have been.", "Keep them as they have been."),
             ("Can you find a PR can you find a PR that caused it?", "Can you find a PR that caused it?"),
@@ -1550,8 +1559,39 @@ mod tests {
             "Is it all I want? I want the same thing.",
             "Thank you thank you so much.",
             "The metro metrics are in.",
+            // a stray sound that doesn't match the next word can't be told from a label
+            "It should become the new f default.",
+            // found by review: each lost a word that was meant
+            "I can t tell if it worked.",
+            "You don t think so?",
+            "They d do it anyway.",
+            "We d decide tomorrow.",
+            "The user s settings are saved.",
+            "The PR s status is green.",
+            "I know that, s something else.",
+            "Don't cry if crying helps.",
+            "Meet me at 5 a m tomorrow.",
+            "Is the 5 a m meeting on?",
+            "It is what it is. What can you do?",
+            "I like what I like. What about you?",
+            "I said what I said, what do you think?",
+            "Will you will, you know, do it?",
+            "He said will you \"will you\" come?",
+            "If you know you know.",
+            "It moves up and down up and down.",
+            "I try and I try and I try.",
         ] {
             assert_eq!(clean(same, &d, &none, &c), same);
+        }
+        for (said, want) in [
+            ("Open src slash c dot rs.", "Open src/c.rs."),
+            ("Type symbol dash v now.", "Type -v now."),
+            ("Use open paren x close paren.", "Use (x)."),
+            ("Send it to j at sign example dot com.", "Send it to j@example.com."),
+            ("It is twenty-five m wide.", "It is 25 m wide."),
+            ("The five thousand m marathon.", "The 5000 m marathon."),
+        ] {
+            assert_eq!(clean(said, &d, &none, &c), want);
         }
         assert_eq!(clean("Install five point two point two today.", &d, &none, &c), "Install 5.2.2 today.");
         assert!(clean("Use k means here.", &d, &none, &c).contains("k-means"));
