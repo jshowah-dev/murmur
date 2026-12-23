@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod cleanup;
+pub mod clipboard;
 pub mod code_names;
 pub mod config;
 pub mod context;

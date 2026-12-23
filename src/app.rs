@@ -195,7 +195,29 @@ fn download_preview(into: PathBuf) {
     }
 }
 
+/// Verifies the packaged binary boots, loads `sherpa-onnx` dynamic libraries, and can construct
+/// default configuration without opening GUI windows or taking the single-instance lock.
+fn run_smoke_check() -> Result<()> {
+    let resampler = sherpa_onnx::LinearResampler::create(48_000, audio::TARGET_RATE as i32)
+        .ok_or_else(|| anyhow::anyhow!("sherpa-onnx LinearResampler failed to initialize"))?;
+    let probe = vec![0.0_f32; 480];
+    let _ = resampler.resample(&probe, true);
+    let _ = Config::default();
+    println!("murmur {} smoke-check ok", env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
 pub fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version") | Some("-V") => {
+            println!("murmur {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--smoke-check") => {
+            return run_smoke_check();
+        }
+        _ => {}
+    }
     #[cfg(target_os = "macos")]
     {
         // each of Murmur's windows in a process of its own (`child`)
@@ -753,7 +775,7 @@ pub fn main() -> Result<()> {
                     listening = false;
                     locked = false;
                     let _ = cmd_tx.send(PipelineCmd::Abort);
-                    if !cfg.mic_always_on {
+                    if should_close_mic_after_dictation(cfg.mic_always_on) {
                         capture.take();
                     }
                 }
@@ -788,7 +810,7 @@ pub fn main() -> Result<()> {
                     listening = false;
                     locked = false;
                     let _ = cmd_tx.send(if ev == HotkeyEvent::Edit { PipelineCmd::Edit(released, target) } else { PipelineCmd::Stop(released, target) });
-                    if !cfg.mic_always_on {
+                    if should_close_mic_after_dictation(cfg.mic_always_on) {
                         capture.take();
                     }
                     if dictating {
@@ -905,7 +927,7 @@ pub fn main() -> Result<()> {
                     said_in = say(&mut mote, &overlay, Message::plain(said), overlay.centre_physical(), None);
                 }
                 PipelineMsg::Error(s) => {
-                    // an error mid-dictation must not leave the speakers muted
+                    // an error mid-dictation must not leave the speakers muted or the mic stuck open
                     output_mute.restore();
                     captioning = false;
                     caption.hide();
@@ -918,6 +940,9 @@ pub fn main() -> Result<()> {
                     listening = false;
                     locked = false;
                     while audio_rx.try_recv().is_ok() {}
+                    if should_close_mic_after_dictation(cfg.mic_always_on) {
+                        capture.take();
+                    }
                     said_in = say(&mut mote, &overlay, Message::plain(&s), overlay.centre_physical(), None);
                 }
                 // the dictation goes on with the previous version, so its landing is left alone
@@ -1016,6 +1041,9 @@ pub fn main() -> Result<()> {
         let _ = woken.ready_timeout(Duration::from_millis(15));
         true
     });
+    // Release the mic handle and speaker mute immediately instead of holding them during QUIT_WAIT.
+    capture.take();
+    output_mute.restore();
     // a dictation already let go of is still decoded and pasted: Shutdown queues behind it
     let _ = cmd_tx.send(PipelineCmd::Shutdown);
     let quit_at = Instant::now();
@@ -1230,6 +1258,11 @@ fn listens_on_press(paused: bool, forwarding: bool) -> bool {
     !paused && forwarding
 }
 
+/// Whether the mic handle must be dropped when a dictation ends (release, cancel, or error).
+fn should_close_mic_after_dictation(mic_always_on: bool) -> bool {
+    !mic_always_on
+}
+
 /// Whether a mic whose stream died is opened again now, or left for the next key-down.
 fn reopen_after_loss(paused: bool, always_on: bool, forwarding: bool) -> bool {
     !paused && (always_on || forwarding)
@@ -1363,6 +1396,17 @@ mod tests {
         assert_eq!(percent(241_234_192, 482_468_385), 49);
         assert_eq!(percent(482_468_385, 482_468_385), 100);
         assert_eq!(percent(10, 0), 100);
+    }
+
+    #[test]
+    fn on_demand_mic_closes_after_dictation_end_or_error() {
+        assert!(should_close_mic_after_dictation(false));
+        assert!(!should_close_mic_after_dictation(true));
+    }
+
+    #[test]
+    fn smoke_check_initializes_resampler_and_defaults() {
+        run_smoke_check().expect("smoke check succeeds");
     }
 
     #[test]

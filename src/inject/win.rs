@@ -176,6 +176,11 @@ impl Board for SystemClipboard {
         }
         Ok(())
     }
+    fn clear(&self) -> Result<()> {
+        let _c = Clipboard::open()?;
+        unsafe { EmptyClipboard()? };
+        Ok(())
+    }
     fn write(&self, text: &str) -> Result<()> {
         set_clipboard_text(text)
     }
@@ -202,10 +207,8 @@ pub fn paste(text: &str, target: isize) -> Result<InjectRecord> {
     };
     sleep(Duration::from_millis(30));
     let hwnd = foreground_hwnd();
-    if let Err(e) = super::check_target(target) {
-        CLIPBOARD.restore_later(swapped);
-        return Err(e);
-    }
+    // Focus changed before Ctrl+V was posted: dropping `swapped` restores the clipboard immediately.
+    super::check_target(target)?;
     let result = chord(VK_V);
     CLIPBOARD.restore_later(swapped);
     result?;

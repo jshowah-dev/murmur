@@ -14,6 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
 
       - name: Read version
@@ -49,7 +51,7 @@ jobs:
         run: |
           # the ONNX tests crash on System32's older onnxruntime.dll unless the bundled DLLs sit next to the test binaries;
           # asked of cargo where those are: on Rust 1.100 target/release/deps no longer existed
-          $exes = cargo test --release --locked --bin murmur --lib --test stt_integration --no-run --message-format=json |
+          $exes = cargo test --release --locked --bin murmur --lib --test stt_integration --test golden_audio_e2e --test fuzz_boundaries --no-run --message-format=json |
             ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.executable } | ForEach-Object { $_.executable }
           if ($LASTEXITCODE -or -not $exes) { throw "no test binaries from cargo test --no-run" }
           # on Rust 1.100 they're in target/release itself, where the DLLs already are
@@ -61,6 +63,10 @@ jobs:
           cargo test --release --locked --bin murmur
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --locked --test golden_audio_e2e
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --locked --test fuzz_boundaries
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # no model on CI: this prints "model not installed; skipping" and proves nothing here
           cargo test --release --locked --test stt_integration -- --nocapture
@@ -118,6 +124,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
 
       - name: Check the tag
@@ -135,8 +143,11 @@ jobs:
 
       - name: Test
         run: |
+          cargo clippy --release --locked --workspace --all-targets -- -D warnings
           cargo test --release --locked --bin murmur
           cargo test --release --locked --lib
+          cargo test --release --locked --test golden_audio_e2e
+          cargo test --release --locked --test fuzz_boundaries
 
       # With the MACOS_CERT_P12 secret (a base64 .p12 holding the Developer ID Application certificate and
       # its key) and MACOS_CERT_PASSWORD, bundle.sh signs with it. With the NOTARY_* secrets as well,
@@ -176,6 +187,11 @@ jobs:
         run: |
           ./scripts/macos/bundle.sh
           ./scripts/macos/dmg.sh
+
+      - name: Smoke test DMG
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          ./scripts/macos/smoke-dmg.sh "murmur-v$v-macos-$(uname -m).dmg" "$v"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

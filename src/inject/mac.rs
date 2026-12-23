@@ -77,6 +77,10 @@ impl Board for Pasteboard {
             Err(anyhow!("the clipboard didn't take its old contents back"))
         }
     }
+    fn clear(&self) -> Result<()> {
+        NSPasteboard::generalPasteboard().clearContents();
+        Ok(())
+    }
     fn write(&self, text: &str) -> Result<()> {
         set_clipboard_text(text)
     }
@@ -93,15 +97,14 @@ pub fn paste(text: &str, target: isize) -> Result<InjectRecord> {
     super::check_target(target)?;
     let swapped = CLIPBOARD.put(text)?;
     if !crate::platform::accessibility_trusted(false) {
+        swapped.keep_on_clipboard();
         return Err(anyhow!("Accessibility isn't allowed for Murmur, so the text was left on the clipboard"));
     }
     // the pasteboard write above is synchronous; this is only a margin
     sleep(Duration::from_millis(5));
     let pid = foreground_hwnd();
-    if let Err(e) = super::check_target(target) {
-        CLIPBOARD.restore_later(swapped);
-        return Err(e);
-    }
+    // Focus changed before Cmd+V was posted: dropping `swapped` restores the clipboard immediately.
+    super::check_target(target)?;
     command(KEY_V);
     CLIPBOARD.restore_later(swapped);
     Ok(record(pid))

@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "protectedFiles": [
+    "golden-paths/registry.json",
+    "golden-paths/specs/**",
+    "tools/tla/run-tlc.py",
+    ".github/scripts/check_guard_integrity.py",
+    ".github/scripts/check_golden_path_drift.py",
+    ".github/scripts/test_guards.py",
+    ".github/scripts/land-check.sh",
+    ".github/workflows/land.yml",
+    ".github/workflows/release.yml",
+    "scripts/macos/smoke-dmg.sh",
+    "tests/golden_audio_e2e.rs",
+    "tests/fuzz_boundaries.rs"
+  ],
+  "paths": [
+    {
+      "id": "GP1",
+      "name": "Hotkey -> Mic Capture -> Transcription -> Clipboard/Paste Lifecycle",
+      "spec": "golden-paths/specs/GP1MurmurAudioClipboardLifecycle.tla",
+      "specConfig": "golden-paths/specs/GP1MurmurAudioClipboardLifecycle.cfg",
+      "brokenConfig": "golden-paths/specs/BrokenClipboardLeakOnQuit.cfg",
+      "brokenConfigs": [
+        {
+          "config": "golden-paths/specs/BrokenMicLeakOnCancel.cfg",
+          "invariant": "MicClosedOnCancel"
+        },
+        {
+          "config": "golden-paths/specs/BrokenMicLeakOnError.cfg",
+          "invariant": "MicClosedOnError"
+        },
+        {
+          "config": "golden-paths/specs/BrokenClipboardClobberOverlap.cfg",
+          "invariant": "OriginalNeverDictatedText"
+        },
+        {
+          "config": "golden-paths/specs/BrokenClipboardLeakOnQuit.cfg",
+          "invariant": "ClipboardRestoredOnQuit"
+        },
+        {
+          "config": "golden-paths/specs/BrokenOverwriteUserCopy.cfg",
+          "invariant": "UserCopyNeverClobbered"
+        },
+        {
+          "config": "golden-paths/specs/BrokenSpeakerMuteLeak.cfg",
+          "invariant": "SpeakerUnmutedWhenNotRecording"
+        }
+      ],
+      "ownerFiles": [
+        "src/app.rs",
+        "src/audio.rs",
+        "src/hotkey.rs",
+        "src/pipeline.rs",
+        "src/clipboard.rs",
+        "src/inject/mod.rs",
+        "src/inject/mac.rs",
+        "src/inject/win.rs",
+        "src/inject/restore.rs"
+      ],
+      "e2eTests": [
+        "tests/golden_audio_e2e.rs"
+      ],
+      "fuzzTests": [
+        "tests/fuzz_boundaries.rs"
+      ]
+    }
+  ]
+}
