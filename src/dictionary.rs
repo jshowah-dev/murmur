@@ -77,6 +77,32 @@ fn append_term(out: &mut String, lead: &str, written: &str, suffix: &str, trail:
     out.push_str(trail);
 }
 
+/// "an Eon review" → "a Neon review": the article before a respelled name follows its new first
+/// sound. "u" and "h" don't show theirs, and an acronym is said by its letters, so those are left.
+fn fix_article(out: &mut String, heard: &str, written: &str) {
+    let vowel = |w: &str| match w.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some('a' | 'e' | 'i' | 'o') => Some(true),
+        Some(c) if c.is_ascii_alphabetic() && !matches!(c, 'u' | 'h') => Some(false),
+        _ => None,
+    };
+    let (Some(was), Some(now)) = (vowel(heard), vowel(written)) else { return };
+    if was == now || written.chars().all(|c| !c.is_lowercase()) {
+        return;
+    }
+    let start = out.trim_end_matches(' ').char_indices().rev().find(|(_, c)| !c.is_alphabetic()).map_or(0, |(i, c)| i + c.len_utf8());
+    match (&out[start..], now) {
+        ("an " | "An ", false) => {
+            out.truncate(start + 1);
+            out.push(' ');
+        }
+        ("a " | "A ", true) => {
+            out.truncate(start + 1);
+            out.push_str("n ");
+        }
+        _ => {}
+    }
+}
+
 /// True when `a` and `b` are just inflectional/derivational variants of the same English word
 /// ("prune"/"Pruned", "hook"/"Hooks", "artifact"/"Artifacts", "scriptural"/"Scripture") rather
 /// than a misheard proper name ("benaja"/"Vanaja", "Shawa"/"Showah").
@@ -309,6 +335,7 @@ impl Dictionary {
                     if first.suffix.is_empty() { None } else { Self::screen_lookup(screen, first.stem).map(|w| (w, first.suffix)) }
                 });
             if let Some((written, suffix)) = found {
+                fix_article(&mut out, first.core, written);
                 append_term(&mut out, first.lead, written, suffix, first.trail);
             } else {
                 out.push_str(first.raw);

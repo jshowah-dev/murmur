@@ -970,7 +970,7 @@ struct Run {
 /// The cardinal or ordinal starting at token i, said as words or mixed with digits.
 fn number_run(tokens: &[&str], i: usize) -> Option<Run> {
     // "a hundred and fifty" is 150, but "a hundred reasons" keeps its words
-    if matches!(tokens[i], "a" | "A") && tokens.get(i + 1).is_some_and(|t| matches!(*t, "hundred" | "thousand")) {
+    if matches!(*tokens.get(i)?, "a" | "A") && tokens.get(i + 1).is_some_and(|t| matches!(*t, "hundred" | "thousand")) {
         let run = number_run_from(tokens, i + 1, 1, Some(Part::Unit))?;
         return (run.len > 1).then(|| Run { len: run.len + 1, small_word: false, ..run });
     }
@@ -1229,6 +1229,37 @@ fn decimal_digit(token: &str) -> Option<char> {
     ONES[..9].iter().position(|w| word.eq_ignore_ascii_case(w)).map(|i| char::from(b'1' + i as u8))
 }
 
+/// "three sixty" → 360, "one fifty eight" → 158: a number from 1 to 9 and then its tens, with how
+/// many tokens they take and the punctuation after. Not a count of something ("two twenty minute
+/// calls"), a label's number ("phase two"), or what is more likely a time ("three thirty").
+fn short_hundreds(tokens: &[&str], out: &[String], i: usize) -> Option<(u64, usize, String)> {
+    let lead = number_run(tokens, i).filter(|r| r.small_word && !r.ordinal && r.value > 0 && r.trail.is_empty())?;
+    let rest = number_run(tokens, i + 1).filter(|r| (20..100).contains(&r.value) && !r.ordinal && r.big.is_none() && r.len <= 2)?;
+    if matches!(rest.value, 30 | 45) || !tokens[i + 1].starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let prev = out.last().map(|p| bare(p)).unwrap_or_default();
+    let prev = prev.as_str();
+    if number(prev).is_some()
+        || LABEL_BEFORE_ONE.contains(&prev)
+        || matches!(prev, "you" | "us" | "these" | "those" | "point")
+        || lead.value == 1 && (prev == "the" || PRONOUN_BEFORE_ONE.contains(&prev))
+    {
+        return None;
+    }
+    let next = tokens.get(i + 1 + rest.len).filter(|_| rest.trail.is_empty()).map(|t| bare(t)).unwrap_or_default();
+    let counts = |w: &str| UNITS_AFTER_ONE.contains(&w) || COUNTED.contains(&w) || matches!(w, "page" | "person" | "point") || number(w).is_some();
+    // "two fifty K" is an amount
+    (next == "k" || !counts(&next)).then(|| (lead.value * 100 + rest.value, 1 + rest.len, rest.trail))
+}
+
+/// "you two", "the two of us": people, never "you 2".
+fn counts_people(tokens: &[&str], out: &[String], i: usize) -> bool {
+    let after = |k: usize| tokens.get(i + k).map(|t| bare(t)).unwrap_or_default();
+    matches!(bare(tokens[i]).as_str(), "two" | "three" | "four")
+        && (out.last().is_some_and(|p| p.eq_ignore_ascii_case("you")) || after(1) == "of" && matches!(after(2).as_str(), "you" | "us"))
+}
+
 /// Numbers the speech model wrote as words come out as digits: "twenty twenty 7" → "2027",
 /// "two hundred and fifty" → "250", "twenty-first" → "21st". A single word under
 /// ten stays a word ("one thing", "the second time") unless a digit is needed ("five percent",
@@ -1261,6 +1292,11 @@ fn words_to_digits(text: &str, small_digits: bool) -> String {
                 continue;
             }
         }
+        if let Some((value, len, trail)) = short_hundreds(&tokens, &out, i) {
+            out.push(format!("{value}{trail}"));
+            i += len;
+            continue;
+        }
         let Some(run) = number_run(&tokens, i) else {
             out.push(tokens[i].to_string());
             i += 1;
@@ -1281,6 +1317,7 @@ fn words_to_digits(text: &str, small_digits: bool) -> String {
         let needs_digit = next.as_deref() == Some("percent")
             || next.as_deref() == Some("point") && tokens.get(i + run.len + 1).is_some_and(|t| decimal_digit(t).is_some());
         let small_as_digit = small_digits
+            && !counts_people(&tokens, &out, i)
             && !run.ordinal
             && ((2..=9).contains(&run.value) || (run.value == 1 && one_wants_digit(&tokens, &out, i, run.len, &run.trail)));
         if run.small_word && !needs_digit && !small_as_digit {
@@ -1725,6 +1762,54 @@ mod tests {
                 assert_eq!(super::clean_with_screen(said, &d, &Snippets::default(), &c, profile, &screen, &[]), said);
             }
         }
+    }
+
+    #[test]
+    fn text_that_ends_on_twenty_does_not_panic() {
+        // the live preview crashed on 2026-12: the words so far stopped at "twenty"
+        let (d, c) = bare_env();
+        for (said, want) in [("Give me twenty", "Give me 20"), ("I was nineteen", "I was 19"), ("Twenty", "20")] {
+            assert_eq!(clean(said, &d, &Snippets::default(), &c), want);
+        }
+    }
+
+    #[test]
+    fn a_hundreds_number_said_short_is_one_number() {
+        let (d, c) = bare_env();
+        let c = Config { small_numbers_as_digits: true, ..c };
+        for (said, want) in [
+            // Jeff's corpus
+            ("Or yeah, Brink's three sixty portal rather.", "Or yeah, Brink's 360 portal rather."),
+            ("The account mentioned above is not a three sixty five account, is it?", "The account mentioned above is not a 365 account, is it?"),
+            ("Five twenty specifically doesn't work.", "520 specifically doesn't work."),
+            // two numbers, or a time
+            ("Book two twenty minute calls.", "Book 2 20 minute calls."),
+            ("Write two fifty page reports.", "Write 2 50 page reports."),
+            ("Let's meet at three twenty.", "Let's meet at 3:20."),
+            ("I tried this one twenty times.", "I tried this one 20 times."),
+            ("Count one two three sixty.", "Count one 2 3 60."),
+        ] {
+            assert_eq!(clean(said, &d, &Snippets::default(), &c), want);
+        }
+    }
+
+    #[test]
+    fn people_are_not_counted_in_digits() {
+        let (d, c) = bare_env();
+        let c = Config { small_numbers_as_digits: true, ..c };
+        for said in ["How about you two audit our environment.", "I want the two of you to come to an agreement.", "I want you two to talk through it."] {
+            assert_eq!(clean(said, &d, &Snippets::default(), &c), said);
+        }
+        assert_eq!(clean("The two of the files, and three branches.", &d, &Snippets::default(), &c), "The 2 of the files, and 3 branches.");
+    }
+
+    #[test]
+    fn the_article_follows_a_corrected_name() {
+        let (d, c) = bare_env();
+        let fix = |said: &str, name: &str| super::clean_with_screen(said, &d, &Snippets::default(), &c, Profile::Plain, &[name.into()], &[]);
+        assert_eq!(fix("Do you have an Eon Review.", "Neon"), "Do you have a Neon Review?");
+        assert_eq!(fix("It needs a Natlassian login.", "Atlassian"), "It needs an Atlassian login.");
+        assert_eq!(fix("Send a benaja note.", "Vanaja"), "Send a Vanaja note.");
     }
 
     fn snips() -> Snippets {
