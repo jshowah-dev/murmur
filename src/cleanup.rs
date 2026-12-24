@@ -1706,6 +1706,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_real_word_is_not_a_misheard_screen_name() {
+        // Jeff's corpus, 2026-12-24 and earlier: each came out as the name beside it
+        let (d, c) = bare_env();
+        for (said, name) in [
+            ("No, I want it all cleaned up. Thanks.", "Cleanup"),
+            ("The sink has to happen every day successfully and cleanly.", "Cleanup"),
+            ("We can pick this back up when our usage resets in a couple of days.", "Recents"),
+            ("You have been doing a decent amount of world building here.", "Recents"),
+            ("The BOLQA build is failing as well.", "Filings"),
+            ("I remind myself to be grateful.", "Gemini"),
+            ("Yeah, for the longest time I just assumed I would retire with this company.", "Ingest"),
+            ("I'm on Migration Jakarta branch.", "Migrating"),
+        ] {
+            let screen = crate::context::screen_words(name);
+            for profile in [Profile::Plain, Profile::Code] {
+                assert_eq!(super::clean_with_screen(said, &d, &Snippets::default(), &c, profile, &screen, &[]), said);
+            }
+        }
+    }
+
     fn snips() -> Snippets {
         Snippets {
             snippets: vec![

@@ -29,6 +29,19 @@ pub fn is_common(word: &str) -> bool {
     }
 }
 
+/// True for a common word or a regular form of one: "cleaned", "failing", "longest", "planned", "tries".
+pub fn is_common_form(word: &str) -> bool {
+    let w = word.to_ascii_lowercase();
+    is_common(&w)
+        || ["s", "es", "d", "ed", "ing", "er", "est", "ly"].iter().filter_map(|suf| w.strip_suffix(suf)).filter(|stem| stem.len() >= 3).any(|stem| {
+            let undoubled = stem.char_indices().next_back().map(|(i, _)| &stem[..i]).filter(|s| s.chars().next_back() == stem.chars().next_back());
+            is_common(stem)
+                || is_common(&format!("{stem}e"))
+                || undoubled.is_some_and(is_common)
+                || stem.strip_suffix('i').is_some_and(|s| is_common(&format!("{s}y")))
+        })
+}
+
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -143,6 +156,16 @@ mod tests {
         assert!(is_common("bowl"));
         assert!(is_common("The"));
         assert!(!is_common("hob"));
+    }
+
+    #[test]
+    fn regular_forms_of_common_words_are_common() {
+        for w in ["cleaned", "Cleanly", "resets", "failing", "longest", "planned", "tries", "using"] {
+            assert!(is_common_form(w), "{w}");
+        }
+        for w in ["benaja", "Shawa", "Vinaja", "Atlasian", "Reyes"] {
+            assert!(!is_common_form(w), "{w}");
+        }
     }
 
     #[test]

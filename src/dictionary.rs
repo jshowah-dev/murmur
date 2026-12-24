@@ -245,6 +245,10 @@ impl Dictionary {
         if let Some(w) = screen.iter().find(|w| w.eq_ignore_ascii_case(core)) {
             return Some(w);
         }
+        // "cleaned" is a word that was said, not a mishearing of a "Cleanup" on screen
+        if phonetic::is_common_form(core) {
+            return None;
+        }
         screen
             .iter()
             .map(String::as_str)
