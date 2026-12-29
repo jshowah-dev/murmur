@@ -33,7 +33,13 @@ fn now() -> u64 {
 
 fn append(p: &Path, item: &Item) {
     let write = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(p)?;
+        #[cfg(unix)]
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         writeln!(f, "{}", serde_json::to_string(item)?)
     };
     // never the text: the log is shared in bug reports

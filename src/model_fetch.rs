@@ -96,9 +96,19 @@ impl FetchError {
                     "Not enough disk space. Murmur needs about 1.2 GB free on the drive with your user folder. Free some up, then Retry.".into()
                 }
                 std::io::ErrorKind::PermissionDenied => {
-                    "Windows blocked Murmur from saving the model in your AppData folder. Retry, or restart and try again.".into()
+                    #[cfg(windows)]
+                    let msg = "Windows blocked Murmur from saving the model in your AppData folder. Retry, or restart and try again.";
+                    #[cfg(not(windows))]
+                    let msg = "macOS blocked Murmur from saving the model in ~/Library/Application Support/Murmur. Retry, or restart and try again.";
+                    msg.into()
                 }
-                _ => "Couldn't save the model to disk. Retry, or check the log in %APPDATA%\\Murmur.".into(),
+                _ => {
+                    #[cfg(windows)]
+                    let msg = "Couldn't save the model to disk. Retry, or check the log in %APPDATA%\\Murmur.";
+                    #[cfg(not(windows))]
+                    let msg = "Couldn't save the model to disk. Retry, or check the log in ~/Library/Application Support/Murmur.";
+                    msg.into()
+                }
             },
         }
     }
@@ -312,7 +322,8 @@ pub fn tar_exe() -> PathBuf {
 /// `dir\.staging` so a crash mid-unpack leaves nothing that looks installed. The archive is
 /// deleted only on success. `progress` gets the bytes unpacked so far, polled while tar runs.
 pub fn extract(archive: &Path, dir: &Path, progress: &mut dyn FnMut(u64)) -> Result<PathBuf, FetchError> {
-    let staging = dir.join(".staging");
+    let tag = archive.file_name().and_then(|n| n.to_str()).unwrap_or("model");
+    let staging = dir.join(format!(".staging-{tag}"));
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
     }
@@ -461,14 +472,28 @@ mod tests {
             FetchError::Io(Error::from(ErrorKind::StorageFull)).advice(),
             "Not enough disk space. Murmur needs about 1.2 GB free on the drive with your user folder. Free some up, then Retry."
         );
-        assert_eq!(
-            FetchError::Io(Error::from(ErrorKind::PermissionDenied)).advice(),
-            "Windows blocked Murmur from saving the model in your AppData folder. Retry, or restart and try again."
-        );
-        assert_eq!(
-            FetchError::Io(Error::other("boom")).advice(),
-            "Couldn't save the model to disk. Retry, or check the log in %APPDATA%\\Murmur."
-        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                FetchError::Io(Error::from(ErrorKind::PermissionDenied)).advice(),
+                "Windows blocked Murmur from saving the model in your AppData folder. Retry, or restart and try again."
+            );
+            assert_eq!(
+                FetchError::Io(Error::other("boom")).advice(),
+                "Couldn't save the model to disk. Retry, or check the log in %APPDATA%\\Murmur."
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                FetchError::Io(Error::from(ErrorKind::PermissionDenied)).advice(),
+                "macOS blocked Murmur from saving the model in ~/Library/Application Support/Murmur. Retry, or restart and try again."
+            );
+            assert_eq!(
+                FetchError::Io(Error::other("boom")).advice(),
+                "Couldn't save the model to disk. Retry, or check the log in ~/Library/Application Support/Murmur."
+            );
+        }
         // the OS's disk-full code (Windows' ERROR_DISK_FULL, ENOSPC elsewhere) reaches us as StorageFull
         let disk_full = if cfg!(windows) { 112 } else { 28 };
         assert!(FetchError::Io(Error::from_raw_os_error(disk_full)).advice().starts_with("Not enough disk space"));

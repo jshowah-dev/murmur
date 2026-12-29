@@ -4,12 +4,15 @@
  *   Hotkey -> Mic Capture -> Transcription -> Clipboard / Paste -> Restore / Quit
  *
  * Mirrors:
- *   - src/hotkey.rs     (push-to-talk, double-tap latch, Esc cancel)
- *   - src/app.rs        (mic handle open/close/reopen, speaker mute/restore, error & quit cleanup)
- *   - src/audio.rs      (cpal capture stream & device-loss reopening)
- *   - src/pipeline.rs   (Start / Stop / Abort / Error / Shutdown)
- *   - src/clipboard.rs  (atomic put(), RAII Swapped guard, delayed restore, finish())
- *   - src/inject/*.rs   (target window verification + Cmd+V / Ctrl+V)
+ *   - src/hotkey.rs        (push-to-talk, double-tap latch, Esc cancel)
+ *   - src/app.rs           (mic handle open/close/reopen, dictation generation IDs, non-blocking release tail,
+ *                           speaker mute/restore, error & quit cleanup)
+ *   - src/audio.rs         (cpal capture stream, idle native-rate pre-roll gating, device-loss reopening)
+ *   - src/audio_out/*.rs   (exact muted device/channel speaker mute & restore on macOS & Windows)
+ *   - src/pipeline.rs      (generation-tagged Start / Stop / Edit / Abort / Error / Shutdown)
+ *   - src/clipboard.rs     (atomic put() with non-clobbering write-error recovery, RAII Swapped guard,
+ *                           delayed restore, finish())
+ *   - src/inject/*.rs      (target window verification + Cmd+V / Ctrl+V + immediate restore on SendInput error)
  *
  * Safety invariants proved exhaustively by TLC:
  *   1. MicClosedOnCancel              — on-demand mic handle always closes on hotkey cancel.
@@ -238,6 +241,14 @@ UserCopy(u) ==
     /\ userCopyCount' = userCopyCount + 1
     /\ UNCHANGED <<micAlwaysOn, session, micOpen, speakerMuted, lastEndReason, clipPhase, savedOrig, pendingCount, pasteCount, userCopyClobbered>>
 
+(* Second paste's board.write() fails before touching the clipboard while a prior paste is pending:
+   the prior paste's pending restore and original remain intact. *)
+PasteWriteFailNoOp ==
+    /\ session # "stopped"
+    /\ clipPhase \in {"in_flight", "waiting"}
+    /\ clipCount = pendingCount
+    /\ UNCHANGED vars
+
 (* App quits: drop mic, unmute speaker, and finish() restores any waiting or in-flight clipboard swap *)
 AppQuit ==
     /\ session # "stopped"
@@ -274,6 +285,7 @@ Next ==
     \/ \E d \in DictationValues : TrayPastePut(d)
     \/ PasteArmRestore
     \/ PasteAbortDrop
+    \/ PasteWriteFailNoOp
     \/ RestoreTimerFire
     \/ \E u \in UserValues : UserCopy(u)
     \/ AppQuit

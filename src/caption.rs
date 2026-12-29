@@ -120,6 +120,10 @@ impl Caption {
         };
         let work = caret::work_area(&anchor);
         let (x, y) = position(place, w, h, work);
+        #[cfg(target_os = "macos")]
+        {
+            self.px_scale = self.surface.scale_for(RECT { left: x, top: y, right: x + w, bottom: y + h });
+        }
         let mut c = Canvas::scaled(w, h, self.px_scale);
         c.capsule(0.0, 0.0, w as f32, h as f32, 0x202020, 0.9);
         c.text(pad, (h - size.1) as f32 / 2.0, &spans, font, size, 1.0);

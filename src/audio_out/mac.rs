@@ -88,8 +88,7 @@ impl OutputMute {
         Self { held: None }
     }
 
-    fn silence() -> Result<Held> {
-        let device = default_output()?;
+    fn silence(device: ObjectId) -> Result<Held> {
         if settable(device, &out(MUTE, 0)) {
             let prior: u32 = get(device, &out(MUTE, 0))?;
             if prior == 0 {
@@ -97,20 +96,25 @@ impl OutputMute {
             }
             return Ok(Held::Mute { device, prior });
         }
+        // Master volume controls all channels on devices that expose it; touching both master and
+        // L/R would read zeroed channels after muting master.
+        let targets: &[u32] = if settable(device, &out(VOLUME, 0)) { &[0] } else { &ELEMENTS[1..] };
         let mut prior = Vec::new();
-        for e in ELEMENTS.into_iter().filter(|&e| settable(device, &out(VOLUME, e))) {
-            let v: f32 = get(device, &out(VOLUME, e))?;
-            if let Err(err) = set(device, &out(VOLUME, e), 0f32) {
-                // don't leave the channels already turned down silent
-                for (e, v) in prior {
-                    let _ = set(device, &out(VOLUME, e), v);
-                }
-                return Err(err);
+        for &e in targets {
+            if settable(device, &out(VOLUME, e)) {
+                prior.push((e, get::<f32>(device, &out(VOLUME, e))?));
             }
-            prior.push((e, v));
         }
         if prior.is_empty() {
             bail!("output device {device} has no mute or volume control");
+        }
+        for (i, &(e, _)) in prior.iter().enumerate() {
+            if let Err(err) = set(device, &out(VOLUME, e), 0f32) {
+                for &(pe, pv) in &prior[..i] {
+                    let _ = set(device, &out(VOLUME, pe), pv);
+                }
+                return Err(err);
+            }
         }
         Ok(Held::Volume { device, prior })
     }
@@ -121,8 +125,11 @@ impl OutputMute {
         if self.held.is_some() {
             return false;
         }
-        let playing = default_output().is_ok_and(|d| get::<u32>(d, &Address { selector: RUNNING, scope: SCOPE_GLOBAL, element: 0 }).is_ok_and(|v| v != 0));
-        match Self::silence() {
+        let Ok(device) = default_output() else {
+            return false;
+        };
+        let playing = get::<u32>(device, &Address { selector: RUNNING, scope: SCOPE_GLOBAL, element: 0 }).is_ok_and(|v| v != 0);
+        match Self::silence(device) {
             Ok(h) => self.held = Some(h),
             Err(e) => log::warn!("mute output: {e:#}"),
         }
@@ -131,13 +138,20 @@ impl OutputMute {
 
     /// Put the output back to what it was before `mute()`.
     pub fn restore(&mut self) {
-        let result = match self.held.take() {
-            None | Some(Held::Mute { prior: 1.., .. }) => Ok(()),
-            Some(Held::Mute { device, .. }) => set(device, &out(MUTE, 0), 0u32),
-            Some(Held::Volume { device, prior }) => prior.into_iter().try_for_each(|(e, v)| set(device, &out(VOLUME, e), v)),
-        };
-        if let Err(e) = result {
-            log::warn!("restore output: {e:#}");
+        match self.held.take() {
+            None | Some(Held::Mute { prior: 1.., .. }) => {}
+            Some(Held::Mute { device, .. }) => {
+                if let Err(e) = set(device, &out(MUTE, 0), 0u32) {
+                    log::warn!("restore output: {e:#}");
+                }
+            }
+            Some(Held::Volume { device, prior }) => {
+                for (e, v) in prior {
+                    if let Err(err) = set(device, &out(VOLUME, e), v) {
+                        log::warn!("restore output channel {e}: {err:#}");
+                    }
+                }
+            }
         }
     }
 }

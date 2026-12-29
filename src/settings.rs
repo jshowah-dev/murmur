@@ -174,8 +174,12 @@ impl Settings {
         }
         if let Some(t) = &mut self.test {
             t.level *= 0.72;
+            #[cfg(target_os = "macos")]
+            const GAIN: f32 = 40.;
+            #[cfg(not(target_os = "macos"))]
+            const GAIN: f32 = 12.;
             for chunk in t.rx.try_iter() {
-                t.level = t.level.max((audio::rms(&chunk) * 12.).min(1.));
+                t.level = t.level.max((audio::rms(&chunk) * GAIN).min(1.));
             }
             t.heard |= t.level > 0.03;
             ui.add(egui::ProgressBar::new(t.level).fill(GREEN));
@@ -285,9 +289,6 @@ impl Settings {
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         egui::Frame::new()
             .fill(crate::correction_ui::BG)
             .inner_margin(20)
@@ -334,6 +335,10 @@ impl Settings {
                     }
                 });
             });
+        // Check Escape after widgets so an open ComboBox popup consumes it first.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 impl eframe::App for Settings {

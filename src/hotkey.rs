@@ -159,7 +159,10 @@ pub(crate) fn down(vk: u16) -> bool {
 }
 
 fn shift_down() -> bool {
-    down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT)
+    #[cfg(target_os = "macos")]
+    return down(VK_SHIFT);
+    #[cfg(not(target_os = "macos"))]
+    return down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT);
 }
 
 /// Mac only: on Windows, Right Alt is AltGr on many layouts and reports Control as held.

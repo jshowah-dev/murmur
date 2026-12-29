@@ -110,9 +110,18 @@ fn fade_alpha(el: Duration) -> Option<f32> {
     (t < 1.0).then(|| 1.0 - ease(motion::easing::EXIT, t))
 }
 
-/// The mote's core and halo radii in points: the mote draws them in physical pixels, unscaled.
+/// The mote's core and halo radii in points: Windows draws them in physical pixels, while macOS
+/// draws them in points scaled by `dot = 0.8`.
 fn dot_radii(pixels_per_point: f32) -> (f32, f32) {
-    (2.5 / pixels_per_point, 12.0 / pixels_per_point)
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pixels_per_point;
+        (2.5 * 0.8, 12.0 * 0.8)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (2.5 / pixels_per_point, 12.0 / pixels_per_point)
+    }
 }
 
 /// Where the mote starts: the card's centre, physical pixels. Not from a minimized window,
@@ -725,9 +734,17 @@ mod tests {
 
     #[test]
     fn the_dot_is_the_motes_size_in_physical_pixels() {
-        assert_eq!(dot_radii(1.0), (2.5, 12.0));
-        let (core, halo) = dot_radii(1.5);
-        assert!((core - 2.5 / 1.5).abs() < 1e-6 && (halo - 8.0).abs() < 1e-6, "{core} {halo}");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(dot_radii(1.0), (2.0, 9.6));
+            assert_eq!(dot_radii(2.0), (2.0, 9.6));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(dot_radii(1.0), (2.5, 12.0));
+            let (core, halo) = dot_radii(1.5);
+            assert!((core - 2.5 / 1.5).abs() < 1e-6 && (halo - 8.0).abs() < 1e-6, "{core} {halo}");
+        }
     }
 
     #[test]

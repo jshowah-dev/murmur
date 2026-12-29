@@ -285,8 +285,11 @@ pub fn file_stamp(p: &Path) -> Stamp {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Writes `contents` through a `.tmp` and a rename, keeping the previous version as `.bak`.
+/// Writes `contents` through a unique `.tmp` (fsynced) and a rename, keeping the previous version as `.bak`.
 pub fn write_with_backup(p: &Path, contents: &str) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
@@ -296,9 +299,22 @@ pub fn write_with_backup(p: &Path, contents: &str) -> Result<()> {
             log::warn!("failed to back up {name}: {e}");
         }
     }
-    let tmp = p.with_extension("toml.tmp");
-    std::fs::write(&tmp, contents).with_context(|| format!("write {name}.tmp"))?;
-    std::fs::rename(&tmp, p).with_context(|| format!("rename {name}.tmp"))
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {name}.tmp"));
+    }
+    if let Err(e) = std::fs::rename(&tmp, p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {name}.tmp"));
+    }
+    Ok(())
 }
 
 /// Writes only if the file is still the version stamped at load (or at the last save).

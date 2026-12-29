@@ -5,8 +5,13 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 
+enum Held {
+    AlreadyMuted,
+    Muted(IAudioEndpointVolume),
+}
+
 pub struct OutputMute {
-    was_muted: Option<bool>,
+    held: Option<Held>,
 }
 
 impl OutputMute {
@@ -15,7 +20,7 @@ impl OutputMute {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        Self { was_muted: None }
+        Self { held: None }
     }
 
     fn endpoint() -> Result<IAudioEndpointVolume> {
@@ -27,20 +32,22 @@ impl OutputMute {
         }
     }
 
-    /// Mute the default output, remembering its prior state. No-op if already holding a mute.
-    /// Returns whether something was playing through it; not known here, so false.
+    /// Mute the default output, remembering the exact endpoint muted so switching default output
+    /// mid-dictation still restores the original device. No-op if already holding a mute.
     pub fn mute(&mut self) -> bool {
-        if self.was_muted.is_some() {
+        if self.held.is_some() {
             return false;
         }
         match Self::endpoint().and_then(|ep| unsafe {
             let prior = ep.GetMute()?.as_bool();
-            if !prior {
+            if prior {
+                Ok(Held::AlreadyMuted)
+            } else {
                 ep.SetMute(true, std::ptr::null())?;
+                Ok(Held::Muted(ep))
             }
-            Ok(prior)
         }) {
-            Ok(prior) => self.was_muted = Some(prior),
+            Ok(h) => self.held = Some(h),
             Err(e) => log::warn!("mute output: {e:#}"),
         }
         false
@@ -48,11 +55,8 @@ impl OutputMute {
 
     /// Put the mute state back to what it was before `mute()`.
     pub fn restore(&mut self) {
-        let Some(prior) = self.was_muted.take() else { return };
-        if prior {
-            return;
-        }
-        if let Err(e) = Self::endpoint().and_then(|ep| unsafe { Ok(ep.SetMute(false, std::ptr::null())?) }) {
+        let Some(Held::Muted(ep)) = self.held.take() else { return };
+        if let Err(e) = unsafe { ep.SetMute(false, std::ptr::null()) } {
             log::warn!("restore output: {e:#}");
         }
     }

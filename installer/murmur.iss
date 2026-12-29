@@ -40,7 +40,6 @@ Source: "target\release\murmur.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "target\release\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "target\release\onnxruntime_providers_shared.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "target\release\sherpa-onnx-c-api.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "target\release\sherpa-onnx-cxx-api.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -87,8 +86,21 @@ begin
       Result := True;
 end;
 
-{ On an upgrade, show start-with-Windows as it is now (the tray may have changed it),
-  unless the command line picked it. This also runs in silent installs. }
+{ True when Murmur is registered in Run and not disabled in Task Manager (StartupApproved odd first byte). }
+function IsAutostartEnabledInRegistry: Boolean;
+var
+  Approved: AnsiString;
+begin
+  Result := RegValueExists(HKCU, RunKey, 'Murmur');
+  if Result and RegQueryBinaryValue(HKCU, ApprovedKey, 'Murmur', Approved) then
+  begin
+    if (Length(Approved) >= 1) and ((Ord(Approved[1]) and 1) <> 0) then
+      Result := False;
+  end;
+end;
+
+{ On an interactive upgrade, show start-with-Windows as it is now (the tray or Task Manager may
+  have changed it), unless the command line picked it. }
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpSelectTasks) and not TasksPrimed then
@@ -96,7 +108,7 @@ begin
     TasksPrimed := True;
     if (WizardForm.PrevAppDir <> '') and not AutostartOnCommandLine then
     begin
-      if RegValueExists(HKCU, RunKey, 'Murmur') then
+      if IsAutostartEnabledInRegistry then
         WizardSelectTasks('autostart')
       else
         WizardSelectTasks('!autostart');
@@ -108,7 +120,14 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    if WizardIsTaskSelected('autostart') then
+    { Silent upgrades (/VERYSILENT from in-app updater) skip wpSelectTasks; preserve the user's
+      existing autostart state instead of re-enabling it. }
+    if WizardSilent and (WizardForm.PrevAppDir <> '') and not AutostartOnCommandLine then
+    begin
+      if RegValueExists(HKCU, RunKey, 'Murmur') then
+        RegWriteStringValue(HKCU, RunKey, 'Murmur', '"' + ExpandConstant('{app}\murmur.exe') + '"');
+    end
+    else if WizardIsTaskSelected('autostart') then
     begin
       RegWriteStringValue(HKCU, RunKey, 'Murmur', '"' + ExpandConstant('{app}\murmur.exe') + '"');
       RegDeleteValue(HKCU, ApprovedKey, 'Murmur');

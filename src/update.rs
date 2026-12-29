@@ -43,8 +43,25 @@ fn release_tag(release: &serde_json::Value) -> Option<String> {
 }
 
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let parts = |v: &str| v.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    parts(latest) > parts(current)
+    fn split(v: &str) -> (Vec<u64>, Option<&str>) {
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (v, None),
+        };
+        let nums = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect();
+        (nums, pre)
+    }
+    let (l_nums, l_pre) = split(latest);
+    let (c_nums, c_pre) = split(current);
+    match l_nums.cmp(&c_nums) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (l_pre, c_pre) {
+            (None, Some(_)) => true,
+            (Some(_), None) | (None, None) => false,
+            (Some(a), Some(b)) => a > b,
+        },
+    }
 }
 
 /// This platform's installer in release `tag`, as `release.yml` names it.
@@ -335,7 +352,7 @@ pub fn install(dmg: &Path) -> std::io::Result<()> {
     let app = Path::new(MAC_APP);
     // beside the installed copy, so the swap is a rename on one volume
     let staged = app.with_file_name(".Murmur-update.app");
-    let mount = dmg.with_extension("mount");
+    let mount = dmg.with_extension(format!("mount-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staged);
     fs::create_dir_all(&mount)?;
     run(Command::new("hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(&mount).arg(dmg))?;
@@ -343,9 +360,12 @@ pub fn install(dmg: &Path) -> std::io::Result<()> {
     let copied = run(Command::new("ditto").arg(mount.join("Murmur.app")).arg(&staged));
     let _ = run(Command::new("hdiutil").args(["detach", "-force"]).arg(&mount));
     let _ = fs::remove_dir(&mount);
-    copied?;
+    if let Err(e) = copied {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(e);
+    }
     let log = fs::File::create(download_dir().join("install.log"))?;
-    Command::new("/bin/sh")
+    let spawned = Command::new("/bin/sh")
         .args(["-c", SWAP_SCRIPT, "swap"])
         .arg(std::process::id().to_string())
         .arg(&staged)
@@ -354,7 +374,12 @@ pub fn install(dmg: &Path) -> std::io::Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()
-        .map(drop)
+        .map(drop);
+    if let Err(e) = spawned {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `$1` pid to wait for, `$2` the staged bundle, `$3` the installed one. Moves the old bundle
@@ -366,7 +391,9 @@ while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
 old="$(dirname "$3")/.Murmur-old.app"
 rm -rf "$old"
 if mv "$3" "$old"; then
-  if mv "$2" "$3"; then rm -rf "$old"; echo "updated $3"; else mv "$old" "$3"; fi
+  if mv "$2" "$3"; then rm -rf "$old"; echo "updated $3"; else mv "$old" "$3"; rm -rf "$2"; fi
+else
+  rm -rf "$2"
 fi
 open "$3"
 "#;
@@ -414,6 +441,9 @@ mod tests {
         assert!(is_newer("1.0.0", "0.9.9"));
         assert!(!is_newer("0.4.3", "0.4.3"));
         assert!(!is_newer("0.4.2", "0.4.3"));
+        assert!(!is_newer("1.0.0-rc.1", "1.0.0"));
+        assert!(is_newer("1.0.0", "1.0.0-rc.1"));
+        assert!(is_newer("0.5.54-rc.1", "0.5.53"));
     }
 
     #[test]

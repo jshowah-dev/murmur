@@ -1,11 +1,20 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::SampleFormat;
+use cpal::{Sample, SampleFormat};
 use crossbeam_channel::Sender;
 use sherpa_onnx::LinearResampler;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 pub const TARGET_RATE: u32 = 16_000;
+
+/// How an open always-on mic behaves between callbacks: idle keeps a native-rate ring in the
+/// callback without resampling or sending; active flushes the ring (or drops it when speakers were
+/// playing) and streams 16 kHz chunks.
+pub const MODE_IDLE: u8 = 0;
+pub const MODE_ACTIVE_PRE_ROLL: u8 = 1;
+pub const MODE_ACTIVE_FRESH: u8 = 2;
 
 /// Append audio in order, evicting old samples before the buffer would grow past the limit.
 pub fn push_recent(buffer: &mut VecDeque<f32>, samples: &[f32], limit: usize) {
@@ -52,6 +61,12 @@ impl Capture {
     }
 
     pub fn start_on(tx: Sender<Vec<f32>>, lost: Sender<()>, preferred: &str) -> Result<Capture> {
+        Self::start_on_gated(tx, lost, preferred, None)
+    }
+
+    /// Like `start_on`, but when `mode` is `Some` and reads `MODE_IDLE`, buffers the last 500 ms
+    /// at the native sample rate in place with zero resampling or channel sends until activated.
+    pub fn start_on_gated(tx: Sender<Vec<f32>>, lost: Sender<()>, preferred: &str, mode: Option<Arc<AtomicU8>>) -> Result<Capture> {
         let host = cpal::default_host();
         let device = if preferred.is_empty() {
             host.default_input_device().ok_or_else(|| anyhow!("no default input device"))?
@@ -69,7 +84,10 @@ impl Capture {
             config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 5);
         }
         let channels = config.channels as usize;
+        ensure!(channels > 0, "input device reported 0 channels");
+        let inv_channels = 1.0 / channels as f32;
         let rate = config.sample_rate;
+        let pre_roll_native = (rate as usize / 2).max(1);
         let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|e| format!("? ({e})"));
         log::info!("mic: {name}, {rate} Hz, {channels} ch, {:?}", supported.sample_format());
         let resampler = if rate != TARGET_RATE {
@@ -94,9 +112,9 @@ impl Capture {
 
         macro_rules! build {
             ($t:ty, $conv:expr) => {{
-                // Resampling returns its own vector. Keep the downmix scratch space
-                // across callbacks, including while the mic is open between dictations.
-                let mut mono = Vec::new();
+                let mut mono = Vec::with_capacity(rate as usize / 10);
+                let mut idle_ring = VecDeque::with_capacity(if mode.is_some() { pre_roll_native } else { 0 });
+                let mut was_active = mode.is_none();
                 device.build_input_stream(
                     config,
                     move |data: &[$t], _: &cpal::InputCallbackInfo| {
@@ -107,11 +125,35 @@ impl Capture {
                         if channels == 1 {
                             mono.extend(data.iter().copied().map($conv));
                         } else {
-                            mono.extend(data.chunks(channels).map(|f| f.iter().map(|&s| $conv(s)).sum::<f32>() / channels as f32));
+                            mono.extend(
+                                data.chunks_exact(channels)
+                                    .map(|f| f.iter().map(|&s| $conv(s)).sum::<f32>() * inv_channels),
+                            );
+                        }
+                        let cur_mode = mode.as_ref().map_or(MODE_ACTIVE_PRE_ROLL, |m| m.load(Ordering::Acquire));
+                        if cur_mode == MODE_IDLE {
+                            if was_active {
+                                idle_ring.clear();
+                                was_active = false;
+                            }
+                            push_recent(&mut idle_ring, &mono, pre_roll_native);
+                            return;
+                        }
+                        if !was_active {
+                            was_active = true;
+                            if cur_mode == MODE_ACTIVE_PRE_ROLL && !idle_ring.is_empty() {
+                                let pre = idle_ring.make_contiguous();
+                                let out = match &resampler {
+                                    Some(r) => r.resample(pre, false),
+                                    None => pre.to_vec(),
+                                };
+                                let _ = tx.try_send(out);
+                            }
+                            idle_ring.clear();
                         }
                         let out = match &resampler {
                             Some(r) => r.resample(&mono, false),
-                            None => std::mem::take(&mut mono),
+                            None => mono.clone(),
                         };
                         let _ = tx.try_send(out);
                     },
@@ -123,8 +165,13 @@ impl Capture {
 
         let stream = match supported.sample_format() {
             SampleFormat::F32 => build!(f32, |s: f32| s),
-            SampleFormat::I16 => build!(i16, |s: i16| s as f32 / i16::MAX as f32),
-            SampleFormat::U16 => build!(u16, |s: u16| (s as f32 - 32768.0) / 32768.0),
+            SampleFormat::F64 => build!(f64, |s: f64| s as f32),
+            SampleFormat::I32 => build!(i32, |s: i32| s.to_sample::<f32>()),
+            SampleFormat::I24 => build!(cpal::I24, |s: cpal::I24| s.to_sample::<f32>()),
+            SampleFormat::I16 => build!(i16, |s: i16| s.to_sample::<f32>()),
+            SampleFormat::U16 => build!(u16, |s: u16| s.to_sample::<f32>()),
+            SampleFormat::I8 => build!(i8, |s: i8| s.to_sample::<f32>()),
+            SampleFormat::U8 => build!(u8, |s: u8| s.to_sample::<f32>()),
             other => return Err(anyhow!("unsupported sample format {other:?}")),
         };
         stream.play().context("start input stream")?;

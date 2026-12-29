@@ -228,7 +228,7 @@ pub fn take_pill_right_click() -> bool {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrustedWithOptions(options: *const NSDictionary<NSString, NSNumber>) -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const NSDictionary<NSString, NSNumber>) -> u8;
 }
 
 /// Whether Murmur may post the Cmd+V that pastes. With `prompt`, macOS shows its "allow in
@@ -237,7 +237,7 @@ pub fn accessibility_trusted(prompt: bool) -> bool {
     // the value of ApplicationServices' kAXTrustedCheckOptionPrompt
     let key = NSString::from_str("AXTrustedCheckOptionPrompt");
     let options = NSDictionary::from_slices(&[&*key], &[&*NSNumber::numberWithBool(prompt)]);
-    unsafe { AXIsProcessTrustedWithOptions(&*options) }
+    unsafe { AXIsProcessTrustedWithOptions(&*options) != 0 }
 }
 
 /// The app in front, by process id.
@@ -245,9 +245,39 @@ pub fn frontmost_pid() -> isize {
     NSWorkspace::sharedWorkspace().frontmostApplication().map_or(0, |a| a.processIdentifier() as isize)
 }
 
+/// Cached height of the primary display (refreshed on display queries) so `cursor()` doesn't
+/// allocate `NSScreen::screens` at 60 Hz.
+static PRIMARY_HEIGHT_BITS: AtomicU64 = AtomicU64::new(0);
+
 /// The height of the display with the menu bar, which AppKit's bottom-up coordinates start from.
 fn primary_height(mtm: MainThreadMarker) -> f64 {
-    NSScreen::screens(mtm).firstObject().map_or(0.0, |s| s.frame().size.height)
+    let h = NSScreen::screens(mtm).firstObject().map_or(0.0, |s| s.frame().size.height);
+    PRIMARY_HEIGHT_BITS.store(h.to_bits(), Ordering::Relaxed);
+    h
+}
+
+fn cached_primary_height(mtm: MainThreadMarker) -> f64 {
+    let bits = PRIMARY_HEIGHT_BITS.load(Ordering::Relaxed);
+    if bits != 0 {
+        f64::from_bits(bits)
+    } else {
+        primary_height(mtm)
+    }
+}
+
+/// The backing scale factor (pixels per point) of the screen containing/nearest `at`.
+pub fn scale_at(at: Rect) -> f32 {
+    let Some(mtm) = MainThreadMarker::new() else { return 2.0 };
+    let primary = primary_height(mtm);
+    let screens = NSScreen::screens(mtm);
+    let rects: Vec<(Rect, Rect)> = screens.iter().map(|s| (flipped(s.frame(), primary), flipped(s.visibleFrame(), primary))).collect();
+    let (cx, cy) = ((at.left + at.right) / 2, (at.top + at.bottom) / 2);
+    let best = rects.iter().enumerate().min_by_key(|(_, (f, _))| {
+        let dx = (f.left - cx).max(cx - (f.right - 1)).max(0) as i64;
+        let dy = (f.top - cy).max(cy - (f.bottom - 1)).max(0) as i64;
+        dx * dx + dy * dy
+    });
+    best.and_then(|(i, _)| screens.iter().nth(i)).map_or(2.0, |s| s.backingScaleFactor() as f32)
 }
 
 /// An AppKit rect (bottom-up from the main display) as a top-left one.
@@ -313,7 +343,7 @@ pub fn top_edge() -> ((f32, f32), f32, (f32, f32)) {
 pub fn cursor() -> (f32, f32) {
     let Some(mtm) = MainThreadMarker::new() else { return (0.0, 0.0) };
     let p = NSEvent::mouseLocation();
-    (p.x as f32, (primary_height(mtm) - p.y) as f32)
+    (p.x as f32, (cached_primary_height(mtm) - p.y) as f32)
 }
 
 /// A borderless window above other windows, on every Space and over full-screen apps, that
@@ -352,12 +382,39 @@ fn image(pixels: &[u32], (pw, ph): (usize, usize)) -> Option<objc2_core_foundati
         log::warn!("panel: {} pixels for a {pw}x{ph} image", pixels.len());
         return None;
     }
-    let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
-    let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(&bytes)));
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+    #[cfg(target_endian = "little")]
+    let cf_data = {
+        // SAFETY: u32 slice is contiguous little-endian BGRA bytes with no padding.
+        let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels)) };
+        CFData::from_bytes(bytes)
+    };
+    #[cfg(not(target_endian = "little"))]
+    let cf_data = {
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        CFData::from_bytes(&bytes)
+    };
+    let provider = CGDataProvider::with_cf_data(Some(&cf_data));
+    thread_local! {
+        static SRGB: Option<objc2_core_foundation::CFRetained<CGColorSpace>> =
+            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+    }
     // 0xAARRGGBB stored little-endian: B, G, R, A in memory
     let info = CGBitmapInfo(CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0);
-    unsafe { CGImage::new(pw, ph, 8, 32, pw * 4, space.as_deref(), info, provider.as_deref(), std::ptr::null(), false, CGColorRenderingIntent::RenderingIntentDefault) }
+    SRGB.with(|space| unsafe {
+        CGImage::new(
+            pw,
+            ph,
+            8,
+            32,
+            pw * 4,
+            space.as_deref(),
+            info,
+            provider.as_deref(),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    })
 }
 
 /// Orders `panel` front unless it's on screen. Asked of the panel rather than remembered: when an
@@ -408,6 +465,10 @@ impl Panel {
     pub fn view(&self) -> Window {
         Window(self.panel.contentView().map_or(0, |v| Retained::as_ptr(&v) as isize))
     }
+
+    pub fn is_visible(&self) -> bool {
+        self.panel.isVisible()
+    }
 }
 
 /// A click-through panel over the whole screen that never moves: what moves is a layer inside
@@ -433,12 +494,25 @@ impl Stage {
     /// rectangle whose top-left is at (x, y) points from the top-left of the main display.
     pub fn show(&self, (x, y, w, h): (f32, f32, f32, f32), pixels: &[u32], size: (usize, usize), scale: f32) {
         let Some(mtm) = MainThreadMarker::new() else { return };
-        let Some(screen) = NSScreen::mainScreen(mtm) else { return };
+        let primary = primary_height(mtm);
+        let screens = NSScreen::screens(mtm);
+        let cx = (x + w / 2.0).round() as i32;
+        let cy = (y + h / 2.0).round() as i32;
+        let screen = screens
+            .iter()
+            .min_by_key(|s| {
+                let f = flipped(s.frame(), primary);
+                let dx = (f.left - cx).max(cx - (f.right - 1)).max(0) as i64;
+                let dy = (f.top - cy).max(cy - (f.bottom - 1)).max(0) as i64;
+                dx * dx + dy * dy
+            })
+            .or_else(|| NSScreen::mainScreen(mtm));
+        let Some(screen) = screen else { return };
         let Some(image) = image(pixels, size) else { return };
         let sf = screen.frame();
         // AppKit owns the view's layer, which counts y up from the bottom like the rest of AppKit:
         // the sprite's bottom edge, from the screen's bottom edge
-        let bottom = (primary_height(mtm) - (y as f64 + h as f64)) - sf.origin.y;
+        let bottom = (primary - (y as f64 + h as f64)) - sf.origin.y;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         if self.panel.frame() != sf {

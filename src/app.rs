@@ -13,8 +13,8 @@ use hotkey::HotkeyEvent;
 use mote::{landing_point, on_done, Landing, Message, Mote, Target};
 use overlay::{Overlay, OverlayState};
 use pipeline::{PipelineCmd, PipelineMsg};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tray::{Tray, TrayEvent};
@@ -62,12 +62,30 @@ fn wants_editor(mut args: impl Iterator<Item = String>) -> Option<editor::Tab> {
 }
 
 /// Opens the editor on `tab` as a separate process, so dictation keeps working while it's open.
-fn open_editor(tray: &Tray, tab: editor::Tab) {
-    let spawned = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(tab.flag()).spawn());
-    if let Err(e) = spawned {
-        log::error!("editor: {e}");
-        tray.notify("Murmur", &format!("Couldn't open the editor: {e}"));
+fn open_editor(tray: &Tray, tab: editor::Tab, children: &mut Vec<std::process::Child>) {
+    match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(tab.flag()).spawn()) {
+        Ok(child) => children.push(child),
+        Err(e) => {
+            log::error!("editor: {e}");
+            tray.notify("Murmur", &format!("Couldn't open the editor: {e}"));
+        }
     }
+}
+
+/// Closes an open mic cleanly: puts the callback in idle mode, drops the stream, and drains any
+/// leftover chunks already queued so old audio can never prepend to a later dictation.
+fn close_mic(capture: &mut Option<audio::Capture>, audio_mode: &AtomicU8, audio_rx: &crossbeam_channel::Receiver<Vec<f32>>) {
+    audio_mode.store(audio::MODE_IDLE, Ordering::Release);
+    capture.take();
+    while audio_rx.try_recv().is_ok() {}
+}
+
+struct PendingRelease {
+    id: u64,
+    released: Instant,
+    until: Instant,
+    target: isize,
+    edit: bool,
 }
 
 /// Results from the update checker and download threads.
@@ -337,7 +355,9 @@ pub fn main() -> Result<()> {
     let (hk_tx, hk_rx) = unbounded::<HotkeyEvent>();
     let (cmd_tx, cmd_rx) = unbounded::<PipelineCmd>();
     let (msg_tx, msg_rx) = unbounded::<PipelineMsg>();
-    let (audio_tx, audio_rx) = unbounded::<Vec<f32>>();
+    // Bounded so a blocked modal or native menu never accumulates audio chunks unboundedly.
+    let (audio_tx, audio_rx) = crossbeam_channel::bounded::<Vec<f32>>(64);
+    let audio_mode = Arc::new(AtomicU8::new(audio::MODE_IDLE));
     // signalled by the capture when its stream dies; one pending signal is enough
     let (lost_tx, lost_rx) = crossbeam_channel::bounded::<()>(1);
 
@@ -355,10 +375,10 @@ pub fn main() -> Result<()> {
     let mut caption = caption::Caption::create()?;
     // a dictation is under way, so its captions are wanted
     let mut captioning = false;
-    // (window, caret) from the lookup that runs when you press the key, for the caption
-    let (live_caret_tx, live_caret_rx) = unbounded::<(isize, Option<RECT>)>();
-    // (window, caret) from the lookup that runs when you let go of the key
-    let (caret_tx, caret_rx) = unbounded::<(isize, Option<RECT>)>();
+    // (dictation_id, window, caret) from the lookup that runs when you press the key, for the caption
+    let (live_caret_tx, live_caret_rx) = unbounded::<(u64, isize, Option<RECT>)>();
+    // (dictation_id, window, caret) from the lookup that runs when you let go of the key
+    let (caret_tx, caret_rx) = unbounded::<(u64, isize, Option<RECT>)>();
     // the window a finished dictation's words will land in, until they do
     let mut awaiting: Option<isize> = None;
     // a Release sent Stop, so the dictation's Done should carry words
@@ -393,17 +413,18 @@ pub fn main() -> Result<()> {
     };
     tray.on_open(menu_check.clone());
     let mut offer = update::Offer::default();
-    // The mic stays open while not paused: a rolling buffer of the last PRE_ROLL_SAMPLES is
-    // fed to the pipeline ahead of the live audio on key-down, so the first consonant is not
-    // lost to device start-up latency.
+    // The mic stays open while not paused: a native-rate ring inside the capture callback keeps
+    // the last 500 ms with zero idle resampling until key-down activates it.
     let mic_start = mic_at_start(cfg.mic_always_on, invite_open && card_at.is_some());
-    let mut capture = if mic_start == MicStart::Now { open_mic(&audio_tx, &lost_tx, &cfg.microphone) } else { None };
+    let mut capture = if mic_start == MicStart::Now { open_mic(&audio_tx, &lost_tx, &cfg.microphone, &audio_mode) } else { None };
     let mic_failed = mic_start == MicStart::Now && capture.is_none();
     // when the deferred mic opens: once the dot has flown to the pill and opened
     let mut mic_due = (mic_start == MicStart::AfterCarry).then(|| Instant::now() + motion::scaled(mote::FLIGHT + motion::duration::ENTER));
     let mut mic_used = Instant::now();
-    let mut ring: VecDeque<f32> = VecDeque::with_capacity(PRE_ROLL_SAMPLES);
     let mut forwarding = false;
+    let mut dictation_id: u64 = 0;
+    let mut pending_release: Option<PendingRelease> = None;
+    let mut children: Vec<std::process::Child> = Vec::new();
     // a Release or Cancel that came in while a window had the loop's attention
     let mut ended: Option<HotkeyEvent> = None;
     let mut paused = false;
@@ -417,7 +438,7 @@ pub fn main() -> Result<()> {
     let mut loudest: f32 = 0.0;
     // the last dictation's mic sent nothing but zeros: blocked, muted or the wrong device
     let mut silent_mic = false;
-    let mut resting_tick: u32 = 0;
+    let mut last_resting = Instant::now();
     let mut output_mute = audio_out::OutputMute::new();
     overlay.set(OverlayState::Idle);
     // the pill starts Idle, so set() doesn't paint it: paint now, or a message said before the
@@ -456,6 +477,12 @@ pub fn main() -> Result<()> {
 
     let mut woken = crossbeam_channel::Select::new();
     woken.recv(&hk_rx);
+    woken.recv(&msg_rx);
+    woken.recv(&caret_rx);
+    woken.recv(&live_caret_rx);
+    woken.recv(&caption_rx);
+    woken.recv(&lost_rx);
+    woken.recv(&up_rx);
     platform::run_event_loop(|| {
         if !overlay.pump_once() {
             return false;
@@ -500,7 +527,7 @@ pub fn main() -> Result<()> {
             mic_due = None;
             // a key-down may have opened it already; a pause opens it again on resume
             if capture.is_none() && !paused && cfg.mic_always_on {
-                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
+                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg, &audio_mode);
                 mic_used = Instant::now();
             }
         }
@@ -512,11 +539,10 @@ pub fn main() -> Result<()> {
             if !forwarding {
                 // what the old device left behind would be prepended to the next dictation
                 while audio_rx.try_recv().is_ok() {}
-                ring.clear();
             }
             if reopen_after_loss(paused, cfg.mic_always_on, forwarding) {
                 log::info!("mic lost; reopening configured input");
-                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
+                capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg, &audio_mode);
             }
         }
         while let Ok(chunk) = audio_rx.try_recv() {
@@ -529,8 +555,28 @@ pub fn main() -> Result<()> {
                     overlay.set(if locked { OverlayState::Locked(l) } else { OverlayState::Listening(l) });
                 }
                 let _ = cmd_tx.send(PipelineCmd::Audio(chunk));
+            }
+        }
+        if let Some(rel) = pending_release.take() {
+            if Instant::now() >= rel.until {
+                finish_release(
+                    rel,
+                    &mut ReleaseCtx {
+                        loudest: &mut loudest,
+                        silent_mic: &mut silent_mic,
+                        output_mute: &mut output_mute,
+                        forwarding: &mut forwarding,
+                        listening: &mut listening,
+                        locked: &mut locked,
+                        audio_mode: &audio_mode,
+                        audio_rx: &audio_rx,
+                        cmd_tx: &cmd_tx,
+                        capture: &mut capture,
+                        mic_always_on: cfg.mic_always_on,
+                    },
+                );
             } else {
-                audio::push_recent(&mut ring, &chunk, PRE_ROLL_SAMPLES);
+                pending_release = Some(rel);
             }
         }
         if overlay.take_right_click() {
@@ -541,7 +587,7 @@ pub fn main() -> Result<()> {
             let mut request_update = false;
             match ev {
                 TrayEvent::Settings | TrayEvent::TogglePreview | TrayEvent::ToggleMute | TrayEvent::PasteLast |
-                TrayEvent::History | TrayEvent::FixLast | TrayEvent::PttKey | TrayEvent::TogglePause if forwarding || expect_words => {
+                TrayEvent::History | TrayEvent::FixLast | TrayEvent::PttKey | TrayEvent::TogglePause | TrayEvent::About if forwarding || expect_words => {
                     tray.set_preferences(&cfg);
                     tray.notify("Murmur", "Finish or cancel dictation first.");
                 }
@@ -561,10 +607,8 @@ pub fn main() -> Result<()> {
                     let dialog = ev == TrayEvent::Settings;
                     if dialog {
                         set_ptt(&ptt_vks, Vec::new());
-                        capture.take();
+                        close_mic(&mut capture, &audio_mode, &audio_rx);
                         mic_due = None;
-                        ring.clear();
-                        while audio_rx.try_recv().is_ok() {}
                     }
                     let next = if dialog {
                         crate::settings::show(&cfg)
@@ -589,6 +633,9 @@ pub fn main() -> Result<()> {
                                         tray.notify("Murmur", if next.keep_history { "Couldn’t save History." } else { "Couldn’t delete the saved History. Remove history.jsonl from the config folder." });
                                     }
                                 }
+                                if cfg.debug_log != next.debug_log {
+                                    log::set_max_level(if next.debug_log { log::LevelFilter::Debug } else { log::LevelFilter::Info });
+                                }
                                 cfg = next;
                                 limit.store(cfg.hands_free_max().as_secs(), std::sync::atomic::Ordering::Relaxed);
                                 mote.set_bubbles(cfg.message_bubbles);
@@ -600,10 +647,11 @@ pub fn main() -> Result<()> {
                     tray.set_preferences(&cfg);
                     if dialog {
                         if !paused && cfg.mic_always_on {
-                            capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
+                            capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg, &audio_mode);
                             mic_used = Instant::now();
                         }
                         set_ptt(&ptt_vks, cfg.ptt_vks());
+                        ended = ended.or(drop_presses(&hk_rx, forwarding));
                     }
                 }
                 TrayEvent::TogglePause => {
@@ -615,25 +663,28 @@ pub fn main() -> Result<()> {
                         if mote.is_speaking() {
                             mote.dismiss();
                         }
-                        capture.take();
-                        ring.clear();
+                        close_mic(&mut capture, &audio_mode, &audio_rx);
                     } else if cfg.mic_always_on {
-                        capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg);
+                        capture = open_mic_or_balloon(&audio_tx, &lost_tx, &tray, &cfg, &audio_mode);
                         mic_used = Instant::now();
                     }
                 }
                 TrayEvent::FixLast => {
+                    set_ptt(&ptt_vks, Vec::new());
                     let out = correction::fix_last(&mut history, &dict, cfg.keep_corpus);
                     said_in = after_fix(out, true, &mut mote, &overlay);
+                    set_ptt(&ptt_vks, cfg.ptt_vks());
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
                 TrayEvent::History => {
+                    set_ptt(&ptt_vks, Vec::new());
                     let removed = history_ui::show(history.newest_first().map(|e| (e.cleaned.clone(), e.raw.clone(), e.at)).collect(), cfg.ptt_key_label());
                     history.remove_rows(&removed);
+                    set_ptt(&ptt_vks, cfg.ptt_vks());
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
-                TrayEvent::EditDictionary => open_editor(&tray, editor::Tab::Dictionary),
-                TrayEvent::EditSnippets => open_editor(&tray, editor::Tab::Snippets),
+                TrayEvent::EditDictionary => open_editor(&tray, editor::Tab::Dictionary, &mut children),
+                TrayEvent::EditSnippets => open_editor(&tray, editor::Tab::Snippets, &mut children),
                 TrayEvent::PttKey => {
                     // not listening while the window is open: pressing the current key there mustn't dictate
                     set_ptt(&ptt_vks, Vec::new());
@@ -678,6 +729,7 @@ pub fn main() -> Result<()> {
                     std::thread::spawn(move || download_model(models, tx));
                 }
                 TrayEvent::About => {
+                    set_ptt(&ptt_vks, Vec::new());
                     let terms = dict.lock().map(|d| d.terms.len()).unwrap_or(0);
                     let updating = offer.in_progress().map(str::to_owned);
                     if let Some((r, clicked)) = about_ui::show(about_ui::model_label(&model_dir), terms, installed_copy, updating) {
@@ -689,6 +741,7 @@ pub fn main() -> Result<()> {
                         }
                         request_update = clicked;
                     }
+                    set_ptt(&ptt_vks, cfg.ptt_vks());
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
                 TrayEvent::Quit => return false,
@@ -705,6 +758,27 @@ pub fn main() -> Result<()> {
         while let Some(ev) = ended.take().or_else(|| hk_rx.try_recv().ok()) {
             match ev {
                 HotkeyEvent::Down if !paused => {
+                    // Finish an active 100 ms release tail from the previous dictation before starting a new one.
+                    if let Some(rel) = pending_release.take() {
+                        finish_release(
+                            rel,
+                            &mut ReleaseCtx {
+                                loudest: &mut loudest,
+                                silent_mic: &mut silent_mic,
+                                output_mute: &mut output_mute,
+                                forwarding: &mut forwarding,
+                                listening: &mut listening,
+                                locked: &mut locked,
+                                audio_mode: &audio_mode,
+                                audio_rx: &audio_rx,
+                                cmd_tx: &cmd_tx,
+                                capture: &mut capture,
+                                mic_always_on: cfg.mic_always_on,
+                            },
+                        );
+                    }
+                    dictation_id = dictation_id.wrapping_add(1);
+                    let cur_id = dictation_id;
                     loudest = 0.0;
                     silent_mic = false;
                     // a new dictation closes the last message
@@ -714,8 +788,9 @@ pub fn main() -> Result<()> {
                     said_in = None;
                     // a lookup still out from the last release must not answer for this dictation
                     unheard_pending = false;
-                    if capture.is_none() {
-                        capture = open_mic(&audio_tx, &lost_tx, &cfg.microphone);
+                    let freshly_opened = capture.is_none();
+                    if freshly_opened {
+                        capture = open_mic(&audio_tx, &lost_tx, &cfg.microphone, &audio_mode);
                         if capture.is_none() {
                             said_in = say(&mut mote, &overlay, Message::plain(if cfg.microphone.is_empty() { notice::MIC } else { "Check your microphone in Settings → Audio" }), overlay.centre_physical(), None);
                             continue;
@@ -723,13 +798,10 @@ pub fn main() -> Result<()> {
                     }
                     mic_used = Instant::now();
                     let playing = cfg.mute_output && output_mute.mute();
-                    let _ = cmd_tx.send(PipelineCmd::Start);
+                    let _ = cmd_tx.send(PipelineCmd::Start(cur_id));
                     // the pre-roll is what was playing, not you: it brought a video's words along
-                    if playing {
-                        ring.clear();
-                    } else if !ring.is_empty() {
-                        let _ = cmd_tx.send(PipelineCmd::Audio(ring.drain(..).collect()));
-                    }
+                    let mode = if playing || freshly_opened { audio::MODE_ACTIVE_FRESH } else { audio::MODE_ACTIVE_PRE_ROLL };
+                    audio_mode.store(mode, Ordering::Release);
                     forwarding = true;
                     if cfg.live_preview {
                         caption.begin(overlay.caption_place());
@@ -742,7 +814,7 @@ pub fn main() -> Result<()> {
                                 Some(caret::Anchor::Caret(r)) => Some(r),
                                 _ => None,
                             };
-                            let _ = tx.send((target, caret));
+                            let _ = tx.send((cur_id, target, caret));
                         });
                     }
                 }
@@ -763,6 +835,7 @@ pub fn main() -> Result<()> {
                     overlay.set(OverlayState::Locked(0.0));
                 }
                 HotkeyEvent::Cancel => {
+                    pending_release = None;
                     captioning = false;
                     caption.hide();
                     awaiting = None;
@@ -770,81 +843,65 @@ pub fn main() -> Result<()> {
                     unheard_pending = false;
                     mote.fade();
                     output_mute.restore();
+                    audio_mode.store(audio::MODE_IDLE, Ordering::Release);
                     forwarding = false;
-                    while audio_rx.try_recv().is_ok() {}
                     listening = false;
                     locked = false;
-                    let _ = cmd_tx.send(PipelineCmd::Abort);
+                    let _ = cmd_tx.send(PipelineCmd::Abort(dictation_id));
                     if should_close_mic_after_dictation(cfg.mic_always_on) {
-                        capture.take();
+                        close_mic(&mut capture, &audio_mode, &audio_rx);
+                    } else {
+                        while audio_rx.try_recv().is_ok() {}
                     }
                 }
                 ev @ (HotkeyEvent::Release | HotkeyEvent::Edit) => {
+                    if !forwarding {
+                        continue;
+                    }
                     let released = Instant::now();
                     let target = inject::foreground_hwnd();
-                    let dictating = forwarding;
-                    // Keep listening a moment: the last word often ends as the key comes up, and
-                    // the mic still holds audio from before the release.
-                    let until = released + RELEASE_TAIL;
-                    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|_| dictating) {
-                        match audio_rx.recv_timeout(left) {
-                            Ok(chunk) => {
-                                loudest = loudest.max(audio::rms(&chunk));
-                                let _ = cmd_tx.send(PipelineCmd::Audio(chunk));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    while let Ok(chunk) = audio_rx.try_recv() {
-                        loudest = loudest.max(audio::rms(&chunk));
-                        let _ = cmd_tx.send(PipelineCmd::Audio(chunk));
-                    }
-                    log::info!("loudest voice rms {loudest:.3}");
-                    silent_mic = dictating && is_silent(loudest);
-                    if silent_mic {
-                        log::warn!("the mic sent only silence; it may be blocked in privacy settings, muted, or the wrong input");
-                    }
-                    loudest = 0.0;
-                    output_mute.restore();
-                    forwarding = false;
+                    let cur_id = dictation_id;
+                    // Switch UI and launch the Accessibility caret lookup immediately while the
+                    // 100 ms release tail collects non-blockingly in the main loop.
                     listening = false;
                     locked = false;
-                    let _ = cmd_tx.send(if ev == HotkeyEvent::Edit { PipelineCmd::Edit(released, target) } else { PipelineCmd::Stop(released, target) });
-                    if should_close_mic_after_dictation(cfg.mic_always_on) {
-                        capture.take();
-                    }
-                    if dictating {
-                        // now, not on the pipeline's Processing: that waits for any decode still running
-                        overlay.set(OverlayState::Processing);
-                        awaiting = Some(target);
-                        expect_words = true;
-                        caret_pending = true;
-                        let tx = caret_tx.clone();
-                        // UIA can take tens of ms; the loop mustn't wait for it
-                        std::thread::spawn(move || {
-                            let t0 = Instant::now();
-                            let found = caret::find(target);
-                            log::info!("caret lookup: {found:?} in {} ms", t0.elapsed().as_millis());
-                            let caret = match found {
-                                Some(caret::Anchor::Caret(r)) => Some(r),
-                                _ => None,
-                            };
-                            let _ = tx.send((target, caret));
-                        });
-                    }
+                    overlay.set(OverlayState::Processing);
+                    awaiting = Some(target);
+                    expect_words = true;
+                    caret_pending = true;
+                    let tx = caret_tx.clone();
+                    std::thread::spawn(move || {
+                        let t0 = Instant::now();
+                        let found = caret::find(target);
+                        log::info!("caret lookup: {found:?} in {} ms", t0.elapsed().as_millis());
+                        let caret = match found {
+                            Some(caret::Anchor::Caret(r)) => Some(r),
+                            _ => None,
+                        };
+                        let _ = tx.send((cur_id, target, caret));
+                    });
+                    pending_release = Some(PendingRelease {
+                        id: cur_id,
+                        released,
+                        until: released + RELEASE_TAIL,
+                        target,
+                        edit: ev == HotkeyEvent::Edit,
+                    });
                 }
-                HotkeyEvent::FixLast => {
+                HotkeyEvent::FixLast if !forwarding && !expect_words => {
                     log::info!("fix-last hotkey");
+                    set_ptt(&ptt_vks, Vec::new());
                     let out = correction::fix_last(&mut history, &dict, cfg.keep_corpus);
                     said_in = after_fix(out, false, &mut mote, &overlay);
+                    set_ptt(&ptt_vks, cfg.ptt_vks());
                     ended = ended.or(drop_presses(&hk_rx, forwarding));
                 }
                 _ => {}
             }
         }
-        while let Ok((target, caret)) = live_caret_rx.try_recv() {
+        while let Ok((id, target, caret)) = live_caret_rx.try_recv() {
             // a lookup from an earlier press, or you've moved on: keep the caption where it is
-            if captioning && target == inject::foreground_hwnd() {
+            if id == dictation_id && captioning && target == inject::foreground_hwnd() {
                 caption.set_caret(caret);
             }
         }
@@ -853,7 +910,10 @@ pub fn main() -> Result<()> {
                 caption.show(text);
             }
         }
-        while let Ok((target, caret)) = caret_rx.try_recv() {
+        while let Ok((id, target, caret)) = caret_rx.try_recv() {
+            if id != dictation_id {
+                continue;
+            }
             caret_pending = false;
             let to = landing_point(awaiting, target, inject::foreground_hwnd(), caret);
             if std::mem::take(&mut unheard_pending) {
@@ -866,38 +926,45 @@ pub fn main() -> Result<()> {
         }
         while let Ok(m) = msg_rx.try_recv() {
             let m = match m {
-                PipelineMsg::Replace(e, target) => PipelineMsg::Done(correction::replace_last(&mut history, e, target)),
+                PipelineMsg::Replace(id, e, target) => PipelineMsg::Done(id, correction::replace_last(&mut history, e, target)),
                 m => m,
             };
             match m {
-                PipelineMsg::Processing => overlay.set(OverlayState::Processing),
-                PipelineMsg::Done(e) => {
-                    captioning = false;
-                    caption.hide();
-                    overlay.set(resting(paused));
-                    overlay.set_quiet(false);
+                PipelineMsg::Processing(id) => {
+                    if id == dictation_id && !forwarding {
+                        overlay.set(OverlayState::Processing);
+                    }
+                }
+                PipelineMsg::Done(id, e) => {
+                    let current = id == dictation_id;
                     let heard = !e.cleaned.is_empty();
                     let unpasted = heard && e.inject.is_none();
-                    let finished = std::mem::take(&mut expect_words);
-                    match unheard(finished && !heard, mote.is_active(), caret_pending) {
-                        Some(Unheard::WaitForCaret) => unheard_pending = true,
-                        Some(Unheard::Here) => {
-                            // the mote is at (or flying to) the caret: it says it there; if it's already fading, say starts a fresh flight to the pill target
-                            awaiting = None;
-                            mote.say(Message::plain(unheard_text(silent_mic)), overlay.centre_physical(), Target::Pill(overlay.above_physical()));
-                            said_in = Some(inject::foreground_hwnd());
-                        }
-                        Some(Unheard::AbovePill) => {
-                            awaiting = None;
-                            said_in = say(&mut mote, &overlay, Message::plain(unheard_text(silent_mic)), overlay.centre_physical(), None);
-                        }
-                        None => {
-                            let same = awaiting.take().is_some_and(|t| t == inject::foreground_hwnd());
-                            match on_done(mote.is_active(), heard, same) {
-                                Landing::Dissolve => mote.dissolve(),
-                                Landing::Fade => mote.fade(),
-                                Landing::Pulse => overlay.pulse(),
-                                Landing::Nothing => {}
+                    if current {
+                        captioning = false;
+                        caption.hide();
+                        overlay.set(resting(paused));
+                        overlay.set_quiet(false);
+                        let finished = std::mem::take(&mut expect_words);
+                        match unheard(finished && !heard, mote.is_active(), caret_pending) {
+                            Some(Unheard::WaitForCaret) => unheard_pending = true,
+                            Some(Unheard::Here) => {
+                                // the mote is at (or flying to) the caret: it says it there; if it's already fading, say starts a fresh flight to the pill target
+                                awaiting = None;
+                                mote.say(Message::plain(unheard_text(silent_mic)), overlay.centre_physical(), Target::Pill(overlay.above_physical()));
+                                said_in = Some(inject::foreground_hwnd());
+                            }
+                            Some(Unheard::AbovePill) => {
+                                awaiting = None;
+                                said_in = say(&mut mote, &overlay, Message::plain(unheard_text(silent_mic)), overlay.centre_physical(), None);
+                            }
+                            None => {
+                                let same = awaiting.take().is_some_and(|t| t == inject::foreground_hwnd());
+                                match on_done(mote.is_active(), heard, same) {
+                                    Landing::Dissolve => mote.dissolve(),
+                                    Landing::Fade => mote.fade(),
+                                    Landing::Pulse => overlay.pulse(),
+                                    Landing::Nothing => {}
+                                }
                             }
                         }
                     }
@@ -911,14 +978,16 @@ pub fn main() -> Result<()> {
                         setup_ui::mark_welcomed();
                     }
                 }
-                PipelineMsg::Scratch { undo, target } => {
-                    captioning = false;
-                    caption.hide();
-                    overlay.set(resting(paused));
-                    overlay.set_quiet(false);
-                    awaiting = None;
-                    expect_words = false;
-                    unheard_pending = false;
+                PipelineMsg::Scratch { id, undo, target } => {
+                    if id == dictation_id {
+                        captioning = false;
+                        caption.hide();
+                        overlay.set(resting(paused));
+                        overlay.set_quiet(false);
+                        awaiting = None;
+                        expect_words = false;
+                        unheard_pending = false;
+                    }
                     let said = match undo {
                         true if correction::scratch_last(&mut history, target) => SCRATCHED,
                         true => NOTHING_TO_SCRATCH,
@@ -926,22 +995,27 @@ pub fn main() -> Result<()> {
                     };
                     said_in = say(&mut mote, &overlay, Message::plain(said), overlay.centre_physical(), None);
                 }
-                PipelineMsg::Error(s) => {
-                    // an error mid-dictation must not leave the speakers muted or the mic stuck open
-                    output_mute.restore();
-                    captioning = false;
-                    caption.hide();
-                    overlay.set(resting(paused));
-                    awaiting = None;
-                    expect_words = false;
-                    unheard_pending = false;
-                    overlay.set_quiet(false);
-                    forwarding = false;
-                    listening = false;
-                    locked = false;
-                    while audio_rx.try_recv().is_ok() {}
-                    if should_close_mic_after_dictation(cfg.mic_always_on) {
-                        capture.take();
+                PipelineMsg::Error(id, s) => {
+                    if id == dictation_id {
+                        // an error mid-dictation must not leave the speakers muted or the mic stuck open
+                        pending_release = None;
+                        output_mute.restore();
+                        audio_mode.store(audio::MODE_IDLE, Ordering::Release);
+                        captioning = false;
+                        caption.hide();
+                        overlay.set(resting(paused));
+                        awaiting = None;
+                        expect_words = false;
+                        unheard_pending = false;
+                        overlay.set_quiet(false);
+                        forwarding = false;
+                        listening = false;
+                        locked = false;
+                        if should_close_mic_after_dictation(cfg.mic_always_on) {
+                            close_mic(&mut capture, &audio_mode, &audio_rx);
+                        } else {
+                            while audio_rx.try_recv().is_ok() {}
+                        }
                     }
                     said_in = say(&mut mote, &overlay, Message::plain(&s), overlay.centre_physical(), None);
                 }
@@ -1020,8 +1094,10 @@ pub fn main() -> Result<()> {
                 }
             }
         }
-        resting_tick = resting_tick.wrapping_add(1);
-        if resting_tick.is_multiple_of(64) {
+        if last_resting.elapsed() >= Duration::from_secs(1) {
+            last_resting = Instant::now();
+            // Reap finished child editor processes so they don't linger as zombies on macOS.
+            children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
             overlay.refresh_resting();
             let m = invite(&cfg.ptt_key_label());
             if let Some((from, to)) = follow_pill(invite_at, overlay.above_physical()).filter(|_| mote.is_saying(&m)) {
@@ -1033,16 +1109,32 @@ pub fn main() -> Result<()> {
             let mins = cfg.idle_unload_minutes;
             if mins > 0 && capture.is_some() && !forwarding && mic_used.elapsed() > cfg.idle_unload() {
                 log::info!("closing mic after idle");
-                capture.take();
-                ring.clear();
+                close_mic(&mut capture, &audio_mode, &audio_rx);
             }
         }
-        // a hotkey event ends the wait: a release mustn't sit out the rest of a tick
-        let _ = woken.ready_timeout(Duration::from_millis(15));
+        // Any channel event wakes the loop immediately; when completely idle back off to 100 ms.
+        let busy = forwarding
+            || pending_release.is_some()
+            || expect_words
+            || captioning
+            || mote.is_active()
+            || timer.as_ref().is_some_and(Mote::is_active)
+            || update_note.as_ref().is_some_and(Mote::is_active)
+            || pending_install.is_some()
+            || mic_due.is_some()
+            || overlay.is_animating();
+        let wait = if let Some(rel) = &pending_release {
+            rel.until.saturating_duration_since(Instant::now()).min(Duration::from_millis(15))
+        } else if busy {
+            Duration::from_millis(15)
+        } else {
+            Duration::from_millis(100)
+        };
+        let _ = woken.ready_timeout(wait);
         true
     });
     // Release the mic handle and speaker mute immediately instead of holding them during QUIT_WAIT.
-    capture.take();
+    close_mic(&mut capture, &audio_mode, &audio_rx);
     output_mute.restore();
     // a dictation already let go of is still decoded and pasted: Shutdown queues behind it
     let _ = cmd_tx.send(PipelineCmd::Shutdown);
@@ -1067,8 +1159,45 @@ const METER_GAIN: f32 = 40.0;
 /// How long a dictation keeps hearing after the key comes up, so its last word isn't clipped.
 pub(crate) const RELEASE_TAIL: Duration = Duration::from_millis(100);
 
-/// Audio kept while idle and prepended on key-down: 500 ms at 16 kHz.
-const PRE_ROLL_SAMPLES: usize = 8_000;
+struct ReleaseCtx<'a> {
+    loudest: &'a mut f32,
+    silent_mic: &'a mut bool,
+    output_mute: &'a mut audio_out::OutputMute,
+    forwarding: &'a mut bool,
+    listening: &'a mut bool,
+    locked: &'a mut bool,
+    audio_mode: &'a AtomicU8,
+    audio_rx: &'a crossbeam_channel::Receiver<Vec<f32>>,
+    cmd_tx: &'a crossbeam_channel::Sender<PipelineCmd>,
+    capture: &'a mut Option<audio::Capture>,
+    mic_always_on: bool,
+}
+
+fn finish_release(rel: PendingRelease, ctx: &mut ReleaseCtx<'_>) {
+    while let Ok(chunk) = ctx.audio_rx.try_recv() {
+        *ctx.loudest = ctx.loudest.max(audio::rms(&chunk));
+        let _ = ctx.cmd_tx.send(PipelineCmd::Audio(chunk));
+    }
+    log::info!("loudest voice rms {:.3}", *ctx.loudest);
+    *ctx.silent_mic = *ctx.forwarding && is_silent(*ctx.loudest);
+    if *ctx.silent_mic {
+        log::warn!("the mic sent only silence; it may be blocked in privacy settings, muted, or the wrong input");
+    }
+    *ctx.loudest = 0.0;
+    ctx.output_mute.restore();
+    ctx.audio_mode.store(audio::MODE_IDLE, Ordering::Release);
+    *ctx.forwarding = false;
+    *ctx.listening = false;
+    *ctx.locked = false;
+    let _ = ctx.cmd_tx.send(if rel.edit {
+        PipelineCmd::Edit { id: rel.id, released: rel.released, target: rel.target }
+    } else {
+        PipelineCmd::Stop { id: rel.id, released: rel.released, target: rel.target }
+    });
+    if should_close_mic_after_dictation(ctx.mic_always_on) {
+        close_mic(ctx.capture, ctx.audio_mode, ctx.audio_rx);
+    }
+}
 
 /// Drops the hotkey events that came in while a window was open, so a key pressed there doesn't
 /// dictate. A recording that was already going keeps its end: dropping that Release or Cancel
@@ -1268,8 +1397,13 @@ fn reopen_after_loss(paused: bool, always_on: bool, forwarding: bool) -> bool {
     !paused && (always_on || forwarding)
 }
 
-fn open_mic(audio_tx: &crossbeam_channel::Sender<Vec<f32>>, lost_tx: &crossbeam_channel::Sender<()>, microphone: &str) -> Option<audio::Capture> {
-    match audio::Capture::start_on(audio_tx.clone(), lost_tx.clone(), microphone) {
+fn open_mic(
+    audio_tx: &crossbeam_channel::Sender<Vec<f32>>,
+    lost_tx: &crossbeam_channel::Sender<()>,
+    microphone: &str,
+    audio_mode: &Arc<AtomicU8>,
+) -> Option<audio::Capture> {
+    match audio::Capture::start_on_gated(audio_tx.clone(), lost_tx.clone(), microphone, Some(audio_mode.clone())) {
         Ok(c) => Some(c),
         Err(e) => {
             log::error!("open mic: {e:#}");
@@ -1285,8 +1419,9 @@ fn open_mic_or_balloon(
     lost_tx: &crossbeam_channel::Sender<()>,
     tray: &Tray,
     cfg: &Config,
+    audio_mode: &Arc<AtomicU8>,
 ) -> Option<audio::Capture> {
-    let c = open_mic(audio_tx, lost_tx, &cfg.microphone);
+    let c = open_mic(audio_tx, lost_tx, &cfg.microphone, audio_mode);
     if c.is_none() {
         tray.show(&notice::mic_balloon(&cfg.ptt_key_label()));
     }

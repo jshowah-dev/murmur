@@ -20,7 +20,9 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 app=target/release/Murmur.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/murmur target/release/*.dylib "$app/Contents/MacOS/"
+cp target/release/murmur target/release/libonnxruntime.dylib target/release/libsherpa-onnx-c-api.dylib "$app/Contents/MacOS/"
+chmod 755 "$app"/Contents/MacOS/*.dylib
+strip -x "$app"/Contents/MacOS/*.dylib
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -44,7 +46,9 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$app/Contents/Info.plist" > /dev/null
 
-iconset=$(mktemp -d)/AppIcon.iconset
+icon_tmp=$(mktemp -d)
+trap 'rm -rf "$icon_tmp"' EXIT
+iconset="$icon_tmp/AppIcon.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256; do
   sips -z "$size" "$size" assets/murmur.png --out "$iconset/icon_${size}x${size}.png" > /dev/null
@@ -58,11 +62,15 @@ iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 identity=${MURMUR_SIGN_IDENTITY:-}
 # a self-signed "Murmur Dev" certificate (Keychain Access › Certificate Assistant › Create a
 # Certificate, type Code Signing) isn't trusted, so it's listed without -v
-if [ -z "$identity" ] && security find-identity -p codesigning | grep -q '"Murmur Dev"'; then
-  identity="Murmur Dev"
+if [ -z "$identity" ]; then
+  all_identities=$(security find-identity -p codesigning || true)
+  if printf '%s\n' "$all_identities" | grep -q '"Murmur Dev"'; then
+    identity="Murmur Dev"
+  fi
 fi
 if [ -z "$identity" ]; then
-  identity=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -n 1)
+  valid_identities=$(security find-identity -v -p codesigning || true)
+  identity=$(printf '%s\n' "$valid_identities" | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -n 1)
 fi
 if [ -z "$identity" ]; then
   identity=-
@@ -77,5 +85,5 @@ for lib in "$app"/Contents/MacOS/*.dylib; do
 done
 codesign --force --sign "$identity" ${flags[@]+"${flags[@]}"} --entitlements scripts/macos/entitlements.plist \
   --identifier dev.jshowah.murmur "$app"
-codesign --verify --strict "$app"
+codesign --verify --deep --strict "$app"
 echo "built $app (v$version, signed by ${identity/#-/ad hoc})"

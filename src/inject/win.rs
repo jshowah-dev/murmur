@@ -8,10 +8,10 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL,
-    VK_V, VK_Z,
+    VK_RETURN, VK_V, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -47,8 +47,8 @@ impl Drop for Clipboard {
 /// Windows makes a CF_DIB copy of a bitmap and keeps it, so an image still comes back.
 fn is_memory_format(f: u32) -> bool {
     // CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_ENHMETAFILE, CF_OWNERDISPLAY, CF_DSPBITMAP,
-    // CF_DSPMETAFILEPICT, CF_DSPENHMETAFILE, then the CF_GDIOBJFIRST..CF_GDIOBJLAST range
-    !matches!(f, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E) && !(0x300..=0x3FF).contains(&f)
+    // CF_DSPMETAFILEPICT, CF_DSPENHMETAFILE, CF_PRIVATEFIRST..=CF_PRIVATELAST, CF_GDIOBJFIRST..=CF_GDIOBJLAST
+    !matches!(f, 2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E) && !(0x200..=0x3FF).contains(&f)
 }
 
 /// Every memory format on the open clipboard, copied out.
@@ -79,7 +79,7 @@ fn save_locked() -> Vec<(u32, Vec<u8>)> {
 /// Puts `bytes` on the open clipboard as format `f`; the clipboard owns the memory once it's set.
 fn set_locked(f: u32, bytes: &[u8]) -> Result<()> {
     unsafe {
-        let h: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))?;
+        let h: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1))?;
         let p = GlobalLock(h) as *mut u8;
         if p.is_null() {
             let _ = GlobalFree(Some(h));
@@ -123,33 +123,53 @@ fn chord(vk: VIRTUAL_KEY) -> Result<()> {
 }
 
 fn type_unicode(text: &str, target: isize) -> Result<()> {
-    let mut inputs = Vec::with_capacity(text.len() * 2);
-    for u in text.encode_utf16() {
-        for up in [false, true] {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: u,
-                        dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE },
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+    let mut batch: Vec<INPUT> = Vec::with_capacity(64);
+    let flush = |batch: &mut Vec<INPUT>| -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
         }
-    }
-    for chunk in inputs.chunks(64) {
         super::check_target(target)?;
         unsafe {
-            let sent = SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
-            if sent as usize != chunk.len() {
-                anyhow::bail!("SendInput sent {sent} of {} inputs", chunk.len());
+            let sent = SendInput(batch, std::mem::size_of::<INPUT>() as i32);
+            if sent as usize != batch.len() {
+                anyhow::bail!("SendInput sent {sent} of {} inputs", batch.len());
+            }
+        }
+        batch.clear();
+        Ok(())
+    };
+    for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        let needed = if ch == '\n' { 2 } else { ch.len_utf16() * 2 };
+        if batch.len() + needed > 64 {
+            flush(&mut batch)?;
+        }
+        if ch == '\n' {
+            batch.push(key(VK_RETURN, false));
+            batch.push(key(VK_RETURN, true));
+        } else {
+            let mut buf = [0u16; 2];
+            for &u in ch.encode_utf16(&mut buf) {
+                for up in [false, true] {
+                    batch.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: u,
+                                dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE },
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    });
+                }
             }
         }
     }
-    Ok(())
+    flush(&mut batch)
 }
 
 fn record(hwnd: isize, method: InjectMethod) -> InjectRecord {
@@ -209,9 +229,9 @@ pub fn paste(text: &str, target: isize) -> Result<InjectRecord> {
     let hwnd = foreground_hwnd();
     // Focus changed before Ctrl+V was posted: dropping `swapped` restores the clipboard immediately.
     super::check_target(target)?;
-    let result = chord(VK_V);
+    // If SendInput fails, drop `swapped` so the original clipboard is restored immediately.
+    chord(VK_V)?;
     CLIPBOARD.restore_later(swapped);
-    result?;
     Ok(record(hwnd, InjectMethod::Paste))
 }
 

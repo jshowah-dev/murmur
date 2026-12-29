@@ -133,6 +133,8 @@ impl DictionaryPanel {
         self.has_comments = false;
         self.undo = None;
         self.banner = None;
+        self.fields += 1;
+        self.proof_at = None;
     }
 
     /// Blocks a write while any term has an error, and says why.
@@ -486,9 +488,9 @@ impl DictionaryPanel {
         }
         if let Some(k) = remove_spoken {
             self.remove_spoken(i, k);
-        }
-        if let Some(k) = insert_spoken {
-            self.working[i].spoken.insert(k, String::new());
+        } else if let Some(k) = insert_spoken {
+            let at = k.min(self.working[i].spoken.len());
+            self.working[i].spoken.insert(at, String::new());
             self.fields += 1;
         }
         if next_focus.is_some() {

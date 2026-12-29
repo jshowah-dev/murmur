@@ -1,4 +1,5 @@
 fn main() {
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         for ico in ["assets/murmur.ico", "assets/tray-live.ico", "assets/tray-paused.ico"] {
             println!("cargo:rerun-if-changed={ico}");

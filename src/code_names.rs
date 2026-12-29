@@ -128,7 +128,16 @@ pub fn apply(text: &str, names: &[String]) -> String {
             *best = (words, Some(n));
         } else if words == best.0 && best.1 != Some(n) {
             // "Cleanup.rs is long" is `cleanup.rs` at the start of a sentence
-            best.1 = best.1.filter(|b| b[1..] == n[1..] && b[..1].eq_ignore_ascii_case(&n[..1])).map(|b| if b.starts_with(|c: char| c.is_ascii_lowercase()) { b } else { n });
+            best.1 = best
+                .1
+                .filter(|b| {
+                    let (mut bc, mut nc) = (b.chars(), n.chars());
+                    match (bc.next(), nc.next()) {
+                        (Some(x), Some(y)) => x.eq_ignore_ascii_case(&y) && bc.as_str() == nc.as_str(),
+                        _ => false,
+                    }
+                })
+                .map(|b| if b.starts_with(|c: char| c.is_ascii_lowercase()) { b } else { n });
         }
     }
     let toks: Vec<(usize, &str)> = text.split_whitespace().map(|s| (s.as_ptr() as usize - text.as_ptr() as usize, s)).collect();
@@ -231,6 +240,7 @@ mod tests {
         assert_eq!(apply("Fix it.\n", &[]), "Fix it.\n");
         assert_eq!(apply(" \n", &find("a_b.rs")), " \n");
         assert_eq!(apply("(See é the / file.)", &find("a_b.rs")), "(See é the / file.)");
+        assert_eq!(apply("open file", &["élan.rs".into(), "Élan.rs".into(), String::new()]), "open file");
     }
 
     #[test]

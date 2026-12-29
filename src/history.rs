@@ -126,14 +126,42 @@ impl History {
         if self.file.is_some() {
             return Ok(());
         }
-        let saved = load(&file)?;
+        let had_in_memory = !self.items.is_empty();
+        let (saved, clean_on_disk) = match std::fs::read(&file) {
+            Ok(b) => {
+                let text = String::from_utf8_lossy(&b);
+                let mut rows = Vec::new();
+                let mut bad = false;
+                for line in text.lines() {
+                    match serde_json::from_str::<Saved>(line) {
+                        Ok(s) => rows.push(s),
+                        Err(_) => bad = true,
+                    }
+                }
+                let clean = !bad && rows.len() <= SAVED;
+                (rows, clean)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+            Err(e) => return Err(e),
+        };
         for s in saved.into_iter().rev() {
             self.items.push_front(s.into());
         }
         self.cap = SAVED;
         self.trim();
         self.file = Some(file);
-        self.rewrite()
+        if !had_in_memory && clean_on_disk {
+            #[cfg(unix)]
+            if let Some(p) = &self.file {
+                std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            }
+            return Ok(());
+        }
+        if let Err(e) = self.rewrite() {
+            self.added = SLACK;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Stops keeping it, and deletes `file`: turned off, nothing dictated stays on disk. Nothing
@@ -182,7 +210,11 @@ impl History {
         self.items.push_back(e);
         self.trim();
         if let Some(file) = &self.file {
-            let added = private(std::fs::OpenOptions::new().append(true), file).and_then(|f| write_lines(f, self.items.back().into_iter()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let added = opts.open(file).and_then(|f| write_lines(f, self.items.back().into_iter()));
             self.added += 1;
             // a failed write can leave half a line for the next one to run into, and the file is
             // only cut back to the cap when it's written whole

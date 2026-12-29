@@ -217,8 +217,9 @@ where
                                 Err(_) => break,
                             }
                         }
-                        // A queued commit replaces this entire audio window.
-                        if matches!(next, Some(PreviewCmd::Commit(_))) {
+                        // A queued Commit or Start supersedes this audio window; Stop still
+                        // flushes any pending audio sent before it.
+                        if matches!(next, Some(PreviewCmd::Commit(_) | PreviewCmd::Start)) {
                             continue;
                         }
                         let t0 = Instant::now();

@@ -103,21 +103,44 @@ impl<B: Board> Restorer<B> {
     /// rather than saving the previous dictation's text.
     pub fn put(&self, text: &str) -> Result<Swapped<'_, B>> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let original = match pending.take() {
-            Some(p) if self.board.count() == p.count => p.original,
-            _ => self.board.save()?,
+        let prior = pending.take();
+        let reuse = prior.as_ref().is_some_and(|p| self.board.count() == p.count);
+        let original = if reuse {
+            None // carried inside `prior` until `write` succeeds
+        } else {
+            self.board.save()?
         };
+        let before_write = self.board.count();
         if let Err(e) = self.board.write(text) {
-            match &original {
-                Some(o) => {
-                    let _ = self.board.put_back(o);
+            if reuse {
+                if let Some(p) = prior {
+                    if self.board.count() == p.count {
+                        // Clipboard was untouched; keep the earlier paste's restore pending.
+                        *pending = Some(p);
+                    } else {
+                        match &p.original {
+                            Some(o) => {
+                                let _ = self.board.put_back(o);
+                            }
+                            None => {
+                                let _ = self.board.clear();
+                            }
+                        }
+                    }
                 }
-                None => {
-                    let _ = self.board.clear();
+            } else if self.board.count() != before_write {
+                match &original {
+                    Some(o) => {
+                        let _ = self.board.put_back(o);
+                    }
+                    None => {
+                        let _ = self.board.clear();
+                    }
                 }
             }
             return Err(e);
         }
+        let original = if reuse { prior.and_then(|p| p.original) } else { original };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         *pending = Some(Pending { id, original, count: self.board.count(), due: None });
         Ok(Swapped { restorer: self, id, resolved: false })
@@ -359,5 +382,39 @@ mod tests {
         assert!(!target_matches(0, 0));
         assert!(!target_matches(1, 2));
         assert!(target_matches(2, 2));
+    }
+
+    #[test]
+    fn write_failure_keeps_earlier_pending_restore_intact() {
+        struct FailSecond {
+            inner: Fake,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        impl Board for FailSecond {
+            type Saved = Vec<(String, String)>;
+            fn save(&self) -> Result<Option<Self::Saved>> { self.inner.save() }
+            fn put_back(&self, saved: &Self::Saved) -> Result<()> { self.inner.put_back(saved) }
+            fn clear(&self) -> Result<()> { self.inner.clear() }
+            fn write(&self, text: &str) -> Result<()> {
+                if self.fail.load(Ordering::Relaxed) {
+                    anyhow::bail!("clipboard busy");
+                }
+                self.inner.write(text)
+            }
+            fn count(&self) -> i64 { self.inner.count() }
+        }
+        let r = Box::leak(Box::new(Restorer::new(
+            FailSecond { inner: Fake::default(), fail: std::sync::atomic::AtomicBool::new(false) },
+            Duration::from_millis(50),
+        )));
+        r.board.inner.write("user-orig").unwrap();
+        let s1 = r.put("first-paste").unwrap();
+        r.restore_later(s1);
+        r.board.fail.store(true, Ordering::Relaxed);
+        assert!(r.put("second-paste").is_err());
+        assert_eq!(r.board.inner.read().as_deref(), Some("first-paste"));
+        assert!(r.has_pending());
+        wait();
+        assert_eq!(r.board.inner.read().as_deref(), Some("user-orig"));
     }
 }

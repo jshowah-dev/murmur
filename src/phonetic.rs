@@ -5,7 +5,11 @@ use std::sync::OnceLock;
 static COMMON: OnceLock<HashSet<&'static str>> = OnceLock::new();
 
 fn common() -> &'static HashSet<&'static str> {
-    COMMON.get_or_init(|| include_str!("common_words.txt").lines().map(str::trim).filter(|l| !l.is_empty()).collect())
+    COMMON.get_or_init(|| {
+        let mut set = HashSet::with_capacity(5_200);
+        set.extend(include_str!("common_words.txt").lines().map(str::trim).filter(|l| !l.is_empty()));
+        set
+    })
 }
 
 fn letters_only(s: &str) -> String {
@@ -58,8 +62,43 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Case-insensitive bounded edit distance on the stack for short ASCII strings (returns false
+/// immediately once every path exceeds `limit`).
+fn ascii_within(a: &str, b: &str, limit: usize) -> Option<bool> {
+    if a.len().max(b.len()) > 64 || !a.is_ascii() || !b.is_ascii() {
+        return None;
+    }
+    if a.len().abs_diff(b.len()) > limit {
+        return Some(false);
+    }
+    let mut row = [0usize; 65];
+    for (i, cell) in row[..=b.len()].iter_mut().enumerate() {
+        *cell = i;
+    }
+    for (i, x) in a.bytes().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        let mut best = row[0];
+        for (j, y) in b.bytes().enumerate() {
+            let above = row[j + 1];
+            let cost = usize::from(!x.eq_ignore_ascii_case(&y));
+            row[j + 1] = (diagonal + cost).min(1 + above.min(row[j]));
+            best = best.min(row[j + 1]);
+            diagonal = above;
+        }
+        if best > limit {
+            return Some(false);
+        }
+    }
+    Some(row[b.len()] <= limit)
+}
+
 /// Normalised Levenshtein <= 0.5, case-insensitive.
 pub fn spelled_alike(a: &str, b: &str) -> bool {
+    let limit = a.len().max(b.len()).max(1) / 2;
+    if let Some(ok) = ascii_within(a, b, limit) {
+        return ok;
+    }
     let la = a.to_ascii_lowercase();
     let lb = b.to_ascii_lowercase();
     let max = la.chars().count().max(lb.chars().count()).max(1);
@@ -68,6 +107,10 @@ pub fn spelled_alike(a: &str, b: &str) -> bool {
 
 /// Normalised Levenshtein <= 1/3, case-insensitive: two letters in six, one in three.
 pub fn spelled_close(a: &str, b: &str) -> bool {
+    let limit = a.len().max(b.len()).max(1) / 3;
+    if let Some(ok) = ascii_within(a, b, limit) {
+        return ok;
+    }
     let la = a.to_ascii_lowercase();
     let lb = b.to_ascii_lowercase();
     let max = la.chars().count().max(lb.chars().count()).max(1);
@@ -77,33 +120,9 @@ pub fn spelled_close(a: &str, b: &str) -> bool {
 /// Tight edit distance for fuzzy screen-name matching: at most 2 edits and <= 1/3 of length
 /// ("benaja"/"Vanaja", "Shawa"/"Showah"), blocking 3-edit long-word collisions ("repeating"/"Replying").
 pub fn spelled_near_name(a: &str, b: &str) -> bool {
-    // Most comparisons are short ASCII names. Keep one edit-distance row on
-    // the stack and stop as soon as every path exceeds the allowed distance.
-    if a.len().max(b.len()) <= 64 && a.is_ascii() && b.is_ascii() {
-        let limit = (a.len().max(b.len()) / 3).min(2);
-        if a.len().abs_diff(b.len()) > limit {
-            return false;
-        }
-        let mut row = [0usize; 65];
-        for (i, cell) in row[..=b.len()].iter_mut().enumerate() {
-            *cell = i;
-        }
-        for (i, x) in a.bytes().enumerate() {
-            let mut diagonal = row[0];
-            row[0] = i + 1;
-            let mut best = row[0];
-            for (j, y) in b.bytes().enumerate() {
-                let above = row[j + 1];
-                let cost = usize::from(!x.eq_ignore_ascii_case(&y));
-                row[j + 1] = (diagonal + cost).min(1 + above.min(row[j]));
-                best = best.min(row[j + 1]);
-                diagonal = above;
-            }
-            if best > limit {
-                return false;
-            }
-        }
-        return row[b.len()] <= limit;
+    let limit = (a.len().max(b.len()) / 3).min(2);
+    if let Some(ok) = ascii_within(a, b, limit) {
+        return ok;
     }
     let la = a.to_ascii_lowercase();
     let lb = b.to_ascii_lowercase();

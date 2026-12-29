@@ -18,8 +18,9 @@ struct Msg<T> {
 /// without an answer, or couldn't run or died (which reads the same).
 pub fn ask<Req: Serialize, Rep: DeserializeOwned>(flag: &str, req: &Req) -> Option<Rep> {
     let run = || -> anyhow::Result<Option<Rep>> {
+        let payload = encode(Some(req))?;
         let mut child = Command::new(std::env::current_exe()?).arg(flag).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let sent = child.stdin.take().expect("piped").write_all(encode(Some(req))?.as_bytes());
+        let sent = child.stdin.take().expect("piped").write_all(payload.as_bytes());
         // waited for even when the write failed, so a child that quit early isn't left a zombie
         let out = child.wait_with_output()?;
         sent?;

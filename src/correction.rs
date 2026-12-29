@@ -59,8 +59,10 @@ pub(crate) fn fix_message(o: &FixOutcome) -> Option<Message> {
             if i > 0 {
                 spans.push((", ".into(), muted));
             }
-            spans.push((shorten(spoken), rgb(SPOKEN)));
-            spans.push((" → ".into(), muted));
+            if !spoken.is_empty() {
+                spans.push((shorten(spoken), rgb(SPOKEN)));
+                spans.push((" → ".into(), muted));
+            }
             spans.push((shorten(written), rgb(AMBER)));
         }
         if o.learned.len() > NAMED {
@@ -102,20 +104,39 @@ pub fn fix_last(history: &mut History, dict: &Arc<Mutex<Dictionary>>, keep_corpu
     }
     {
         let mut d = dict.lock().unwrap_or_else(|e| e.into_inner());
-        match Dictionary::load_or_seed() {
-            Ok(fresh) => {
-                *d = fresh;
-                let l = d.learn(&last.cleaned, &edited);
-                if !l.is_empty() {
-                    if let Err(e) = d.save() {
-                        log::error!("save dictionary: {e}");
+        let dict_path = crate::dictionary::path();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match Dictionary::load_stamped(&dict_path) {
+                Ok((mut fresh, stamp)) => {
+                    let l = fresh.learn(&last.cleaned, &edited);
+                    if l.is_empty() {
+                        *d = fresh;
+                        break;
+                    }
+                    match fresh.save_if_unchanged(&dict_path, stamp) {
+                        Ok(crate::dictionary::SaveOutcome::Saved(_)) => {
+                            *d = fresh;
+                            out.learned = l.iter().map(|t| (t.spoken.last().cloned().unwrap_or_default(), t.written.clone())).collect();
+                            break;
+                        }
+                        Ok(crate::dictionary::SaveOutcome::Conflict) if attempts < 2 => continue,
+                        Ok(crate::dictionary::SaveOutcome::Conflict) => {
+                            log::warn!("save dictionary: concurrent edit conflict");
+                            break;
+                        }
+                        Err(e) => {
+                            log::error!("save dictionary: {e}");
+                            break;
+                        }
                     }
                 }
-                out.learned = l.iter().map(|t| (t.spoken.last().cloned().unwrap_or_default(), t.written.clone())).collect();
-            }
-            Err(e) => {
-                log::error!("reload dictionary: {e:#}");
-                out.not_learned = Some(crate::notice::file_problem(&crate::dictionary::path(), &e, crate::notice::Effect::CorrectionsOff));
+                Err(e) => {
+                    log::error!("reload dictionary: {e:#}");
+                    out.not_learned = Some(crate::notice::file_problem(&dict_path, &e, crate::notice::Effect::CorrectionsOff));
+                    break;
+                }
             }
         }
     }
@@ -273,5 +294,7 @@ mod tests {
         let m = fix_message(&FixOutcome { replaced: true, ..Default::default() }).unwrap();
         assert_eq!(text(&m), "Replaced");
         assert_eq!(fix_message(&FixOutcome::default()), None);
+        let m = fix_message(&FixOutcome { learned: vec![(String::new(), "Murmur".into())], replaced: true, ..Default::default() }).unwrap();
+        assert_eq!(text(&m), "Learned Murmur");
     }
 }

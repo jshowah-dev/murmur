@@ -579,25 +579,33 @@ impl Surface {
 #[cfg(target_os = "macos")]
 pub(crate) struct Surface {
     panel: crate::platform::Stage,
-    /// pixels per point
-    scale: f32,
+    /// pixels per point for the current display
+    scale: std::cell::Cell<f32>,
 }
 
 #[cfg(target_os = "macos")]
 impl Surface {
     pub(crate) fn create() -> Result<Surface> {
-        Ok(Surface { panel: crate::platform::Stage::new()?, scale: crate::platform::work_area().1 })
+        Ok(Surface { panel: crate::platform::Stage::new()?, scale: std::cell::Cell::new(crate::platform::work_area().1) })
     }
 
     /// (message scale, points per unit, pixels drawn per unit, dot size). A point-sized dot comes
     /// out about a third bigger than Windows' pixel-sized one on a typical laptop; 0.8 evens it.
     pub(crate) fn scales(&self) -> (f32, f32, f32, f32) {
-        (1.0, 1.0, self.scale, 0.8)
+        (1.0, 1.0, self.scale.get(), 0.8)
+    }
+
+    /// Refreshes pixel scale for the display containing `at` and returns the new `px_scale`.
+    pub(crate) fn scale_for(&self, at: RECT) -> f32 {
+        let s = crate::platform::scale_at(at);
+        self.scale.set(s);
+        s
     }
 
     pub(crate) fn push(&self, x: i32, y: i32, w: i32, h: i32, px: &[u32]) {
-        let size = (canvas::pixels(w, self.scale) as usize, canvas::pixels(h, self.scale) as usize);
-        self.panel.show((x as f32, y as f32, w as f32, h as f32), px, size, self.scale);
+        let scale = self.scale.get();
+        let size = (canvas::pixels(w, scale) as usize, canvas::pixels(h, scale) as usize);
+        self.panel.show((x as f32, y as f32, w as f32, h as f32), px, size, scale);
     }
 
     /// `push` orders the panel front the first time.
@@ -744,14 +752,22 @@ impl Mote {
     /// The frame for `s`: (x, y, w, h, pixels), physical pixels; None when it's the one already
     /// on screen (a held message is the same frame every tick).
     fn frame(&mut self, s: &Sprite) -> Option<(i32, i32, i32, i32, Vec<u32>)> {
+        let at_rect = RECT { left: s.at.0 as i32, top: s.at.1 as i32, right: s.at.0 as i32 + 1, bottom: s.at.1 as i32 + 1 };
+        #[cfg(target_os = "macos")]
+        {
+            let next_scale = self.surface.scale_for(at_rect);
+            if (next_scale - self.px_scale).abs() > f32::EPSILON {
+                self.px_scale = next_scale;
+                self.last = None;
+            }
+        }
         let Some(m) = self.flight.message().filter(|_| s.open > 0.0) else {
             let (x, y) = ((s.at.0 - S as f32 / 2.0).round() as i32, (s.at.1 - S as f32 / 2.0).round() as i32);
             return changed(&mut self.last, s, x, y, S, S).then(|| (x, y, S, S, render_scaled(s, self.px_scale)));
         };
         let (font, text, work) = *self.layout.get_or_insert_with(|| {
             let font = (16.0 * self.scale).round() as i32;
-            let at = RECT { left: s.at.0 as i32, top: s.at.1 as i32, right: s.at.0 as i32 + 1, bottom: s.at.1 as i32 + 1 };
-            let work = crate::caret::work_area(&crate::caret::Anchor::Area(at));
+            let work = crate::caret::work_area(&crate::caret::Anchor::Area(at_rect));
             let u = |v: i32| (v as f32 * self.unit).round() as i32;
             (font, canvas::measure(&m.0, font), RECT { left: u(work.left), top: u(work.top), right: u(work.right), bottom: u(work.bottom) })
         });

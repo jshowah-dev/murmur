@@ -289,7 +289,7 @@ fn accept_self_correction(input: &str, before: &[String], after: &[String]) -> b
 /// answering prompts, no added newlines), else `None` (keep the deterministic rules' text).
 pub fn accept(input: &str, output: &str) -> Option<String> {
     let out = output.trim().trim_matches(|c| c == '"' || c == '`' || c == '“' || c == '”').trim();
-    if out.is_empty() || (out.contains('\n') && !input.contains('\n')) {
+    if out.is_empty() || (out.contains('\n') && !input.contains('\n')) || out.contains("```") || out.contains("**") {
         return None;
     }
     // Restore straight apostrophes if the transcript didn't use curly ones, before equality checks.
@@ -322,7 +322,11 @@ fn request_body(model: &str, text: &str, max_tokens: u32) -> String {
 }
 
 fn post(cfg: &Config, request: String, timeout: Duration) -> anyhow::Result<String> {
-    let agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).build().new_agent();
+    let agent = ureq::Agent::config_builder()
+        .tls_config(crate::model_fetch::os_tls())
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent();
     let url = format!("{}/chat/completions", cfg.rewrite_url.trim_end_matches('/'));
     let body = agent.post(&url).header("Content-Type", "application/json").send(request)?.body_mut().read_to_string()?;
     let v: serde_json::Value = serde_json::from_str(&body)?;
@@ -581,6 +585,7 @@ mod tests {
         assert_eq!(accept(said, "Friday."), None, "too short");
         assert_eq!(accept(said, ""), None);
         assert_eq!(accept("Say hello. Actually, say hi.", "Here is a poem about hello and hi."), None);
+        assert_eq!(accept(said, "**I think we should ship it Friday.**"), None, "markdown rejected in self-correction");
     }
 
     #[test]

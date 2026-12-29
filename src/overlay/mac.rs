@@ -19,24 +19,30 @@ pub fn live() -> bool {
 /// Windows, where the pill is at the bottom) lands just under the island instead.
 const BELOW: f32 = 50.0;
 
+type Edge = ((f32, f32), f32, (f32, f32));
+
 pub struct Overlay {
     panel: Panel,
     pill: Pill,
     /// where the pill was last drawn: (x, y, w, h) points from the main display's top-left
     at: (f32, f32, f32, f32),
+    /// screen geometry last painted, so idle refresh skips identical redraws
+    last_edge: Option<Edge>,
 }
 
 impl Overlay {
     pub fn create() -> Result<Overlay> {
-        Ok(Overlay { panel: Panel::new()?, pill: Pill::new(crate::editor_kit::reduced_motion()), at: (0.0, 0.0, 0.0, 0.0) })
+        Ok(Overlay { panel: Panel::new()?, pill: Pill::new(crate::editor_kit::reduced_motion()), at: (0.0, 0.0, 0.0, 0.0), last_edge: None })
     }
 
     /// Top-centre of the screen you're working on; the top edge stays put as the island grows.
     fn paint(&mut self) {
-        let ((mid, top), scale, (notch_w, notch_h)) = platform::top_edge();
+        let edge = platform::top_edge();
+        let ((mid, top), scale, (notch_w, notch_h)) = edge;
         let (w, h, pixels) = render_scaled(self.pill.state, self.pill.look, Mount::Island { notch_w, notch_h }, scale);
         let (w, h) = (w as f32, h as f32);
         self.at = ((mid - w / 2.0).round(), top.round(), w, h);
+        self.last_edge = Some(edge);
         let size = (crate::canvas::pixels(w as i32, scale) as usize, crate::canvas::pixels(h as i32, scale) as usize);
         self.panel.show(self.at, &pixels, size, scale);
     }
@@ -69,22 +75,33 @@ impl Overlay {
 
     pub fn set(&mut self, state: OverlayState) {
         LIVE.store(!state.is_resting(), Ordering::Relaxed);
+        if !state.is_resting() {
+            self.panel.set_clickable(false);
+        }
         if self.pill.set(state) {
             self.paint();
         }
     }
 
-    /// Re-paint the resting pill so it follows the screen you're working on.
+    /// Re-paint the resting pill only when the active screen or visibility changed.
     pub fn refresh_resting(&mut self) {
         if self.pill.state.is_resting() {
-            self.paint();
+            let edge = platform::top_edge();
+            if self.last_edge != Some(edge) || !self.panel.is_visible() {
+                self.paint();
+            }
         }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.pill.is_animating()
     }
 
     pub fn animate(&mut self) {
         let (x, y, w, h) = self.at;
         let (cx, cy) = platform::cursor();
-        self.panel.set_clickable(cx >= x && cx < x + w && cy >= y && cy < y + h);
+        let clickable = self.pill.state.is_resting() && cx >= x && cx < x + w && cy >= y && cy < y + h;
+        self.panel.set_clickable(clickable);
         let near = || {
             let pill = Rect { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
             nearness((cx as i32, cy as i32), pill)

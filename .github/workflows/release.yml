@@ -42,7 +42,7 @@ jobs:
           }
           cargo build --release --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($dll in 'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll') {
+          foreach ($dll in 'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'sherpa-onnx-c-api.dll') {
             if (-not (Test-Path "target/release/$dll")) { throw "missing target/release/$dll" }
           }
 
@@ -60,6 +60,8 @@ jobs:
             Write-Output "DLLs next to the tests in $_"
             Copy-Item target/release/*.dll $_
           }
+          cargo clippy --release --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked --bin murmur
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked --lib
@@ -77,7 +79,7 @@ jobs:
         shell: pwsh
         run: |
           $name = "murmur-v${{ steps.ver.outputs.version }}-windows-x64"
-          $files = @('murmur.exe', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll') |
+          $files = @('murmur.exe', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'sherpa-onnx-c-api.dll') |
             ForEach-Object { "target/release/$_" }
           foreach ($doc in 'README.md', 'LICENSE') {
             if (Test-Path $doc) { $files += $doc }
@@ -144,6 +146,8 @@ jobs:
       - name: Test
         run: |
           cargo clippy --release --locked --workspace --all-targets -- -D warnings
+          cargo clippy --release --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked --bin murmur
           cargo test --release --locked --lib
           cargo test --release --locked --test golden_audio_e2e
@@ -162,6 +166,10 @@ jobs:
           NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
         run: |
           if [ -z "$MACOS_CERT_P12" ]; then
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              echo "ERROR: MACOS_CERT_P12 secret is required for tag releases" >&2
+              exit 1
+            fi
             echo "no MACOS_CERT_P12 secret: signing ad hoc"
             exit 0
           fi
@@ -181,6 +189,9 @@ jobs:
           if [ -n "$NOTARY_PASSWORD" ]; then
             xcrun notarytool store-credentials murmur-notary --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
             echo "MURMUR_NOTARY_PROFILE=murmur-notary" >> "$GITHUB_ENV"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "ERROR: NOTARY_PASSWORD secret is required for tag releases" >&2
+            exit 1
           fi
 
       - name: Package

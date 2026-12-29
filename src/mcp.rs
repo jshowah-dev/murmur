@@ -101,6 +101,9 @@ fn call(name: &str, args: &Value, saved: Vec<Saved>, now: u64) -> Result<Value, 
         .rev()
         .filter(|s| s.t >= since)
         .filter(|s| {
+            if words.is_empty() {
+                return true;
+            }
             let text = s.text.to_lowercase();
             words.iter().all(|w| text.contains(w))
         })
@@ -236,7 +239,15 @@ pub fn run() -> anyhow::Result<()> {
 /// What to paste in a terminal to connect Claude Code to this copy of Murmur.
 pub fn claude_code_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    Some(format!("claude mcp add --scope user murmur -- \"{}\" {FLAG}", exe.display()))
+    #[cfg(unix)]
+    {
+        let escaped = exe.to_string_lossy().replace('\'', "'\\''");
+        Some(format!("claude mcp add --scope user murmur -- '{escaped}' {FLAG}"))
+    }
+    #[cfg(windows)]
+    {
+        Some(format!("claude mcp add --scope user murmur -- \"{}\" {FLAG}", exe.display()))
+    }
 }
 
 #[cfg(test)]

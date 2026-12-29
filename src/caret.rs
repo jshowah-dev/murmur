@@ -169,23 +169,39 @@ mod ax {
     /// accessibility tree only once something asks for it, through AXManualAccessibility.
     /// Asked once per app; the tree arrives a moment later, so the first dictation may miss.
     fn wake(pid: i32) {
-        let Ok(mut woken) = WOKEN.lock() else { return };
-        if pid <= 0 || woken.contains(&pid) {
+        if pid <= 0 {
             return;
         }
-        woken.push(pid);
-        let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+        {
+            let Ok(mut woken) = WOKEN.lock() else { return };
+            if woken.contains(&pid) {
+                return;
+            }
+            woken.push(pid);
+        }
+        let Some(app) = Owned::new(unsafe { AXUIElementCreateApplication(pid) }) else { return };
+        unsafe { AXUIElementSetMessagingTimeout(app.as_ptr(), 0.25) };
         let attr = name("AXManualAccessibility");
-        let err = unsafe { AXUIElementSetAttributeValue(app.0, CFRetained::as_ptr(&attr).as_ptr() as Ref, kCFBooleanTrue) };
+        let err = unsafe { AXUIElementSetAttributeValue(app.as_ptr(), CFRetained::as_ptr(&attr).as_ptr() as Ref, kCFBooleanTrue) };
         log::info!("asked app {pid} for its accessibility tree (AX error {err})");
     }
 
-    /// A CoreFoundation object this code got from a Create or Copy call, released on drop.
-    struct Owned(Ref);
+    /// A non-null CoreFoundation object this code got from a Create or Copy call, released on drop.
+    struct Owned(std::ptr::NonNull<c_void>);
+
+    impl Owned {
+        fn new(ptr: Ref) -> Option<Self> {
+            std::ptr::NonNull::new(ptr as *mut c_void).map(Self)
+        }
+
+        fn as_ptr(&self) -> Ref {
+            self.0.as_ptr() as Ref
+        }
+    }
 
     impl Drop for Owned {
         fn drop(&mut self) {
-            unsafe { CFRelease(self.0) };
+            unsafe { CFRelease(self.as_ptr()) };
         }
     }
 
@@ -196,21 +212,21 @@ mod ax {
     fn attribute(element: &Owned, attr: &str) -> Option<Owned> {
         let attr = name(attr);
         let mut out = null();
-        let err = unsafe { AXUIElementCopyAttributeValue(element.0, CFRetained::as_ptr(&attr).as_ptr() as Ref, &mut out) };
-        (err == 0 && !out.is_null()).then(|| Owned(out))
+        let err = unsafe { AXUIElementCopyAttributeValue(element.as_ptr(), CFRetained::as_ptr(&attr).as_ptr() as Ref, &mut out) };
+        if err == 0 { Owned::new(out) } else { None }
     }
 
     fn parameterized(element: &Owned, attr: &str, parameter: &Owned) -> Option<Owned> {
         let attr = name(attr);
         let mut out = null();
-        let err = unsafe { AXUIElementCopyParameterizedAttributeValue(element.0, CFRetained::as_ptr(&attr).as_ptr() as Ref, parameter.0, &mut out) };
-        (err == 0 && !out.is_null()).then(|| Owned(out))
+        let err = unsafe { AXUIElementCopyParameterizedAttributeValue(element.as_ptr(), CFRetained::as_ptr(&attr).as_ptr() as Ref, parameter.as_ptr(), &mut out) };
+        if err == 0 { Owned::new(out) } else { None }
     }
 
     /// The text-marker range between markers `a` and `b`, in either order.
     fn marker_range(element: &Owned, a: &Owned, b: &Owned) -> Option<Owned> {
-        let pair = [a.0, b.0];
-        let array = Owned(unsafe { CFArrayCreate(null(), pair.as_ptr(), 2, &kCFTypeArrayCallBacks) });
+        let pair = [a.as_ptr(), b.as_ptr()];
+        let array = Owned::new(unsafe { CFArrayCreate(null(), pair.as_ptr(), 2, &kCFTypeArrayCallBacks) })?;
         parameterized(element, "AXTextMarkerRangeForUnorderedTextMarkers", &array)
     }
 
@@ -242,7 +258,7 @@ mod ax {
 
     fn value<T: Default>(v: &Owned, kind: u32) -> Option<T> {
         let mut out = T::default();
-        unsafe { AXValueGetValue(v.0, kind, (&mut out as *mut T).cast()) }.then_some(out)
+        unsafe { AXValueGetValue(v.as_ptr(), kind, (&mut out as *mut T).cast()) }.then_some(out)
     }
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> RECT {
@@ -252,33 +268,51 @@ mod ax {
     /// Last character of a CFString; half of a surrogate pair reads as U+FFFD, still not a space.
     fn last_char(s: &Owned) -> Option<char> {
         unsafe {
-            if CFGetTypeID(s.0) != CFStringGetTypeID() {
+            if CFGetTypeID(s.as_ptr()) != CFStringGetTypeID() {
                 return None;
             }
-            let n = CFStringGetLength(s.0);
+            let n = CFStringGetLength(s.as_ptr());
             if n <= 0 {
                 return None;
             }
-            let unit = CFStringGetCharacterAtIndex(s.0, n - 1);
+            let unit = CFStringGetCharacterAtIndex(s.as_ptr(), n - 1);
             Some(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'))
         }
     }
 
     pub(super) fn preceding(expected: &str) -> Option<String> {
-        let system = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
+        let system = Owned::new(unsafe { AXUIElementCreateSystemWide() })?;
+        unsafe { AXUIElementSetMessagingTimeout(system.as_ptr(), 0.25) };
         let focused = attribute(&system, "AXFocusedUIElement")?;
-        let sel = value::<CfRange>(&attribute(&focused, "AXSelectedTextRange")?, CF_RANGE)?;
-        let length = expected.encode_utf16().count() as isize;
-        if sel.length != 0 || sel.location < length { return None; }
-        let range = CfRange { location: sel.location - length, length };
-        let param = Owned(unsafe { AXValueCreate(CF_RANGE, (&range as *const CfRange).cast()) });
-        string(&parameterized(&focused, "AXStringForRange", &param)?)
+        if let Some(sel) = attribute(&focused, "AXSelectedTextRange").and_then(|v| value::<CfRange>(&v, CF_RANGE)) {
+            let length = expected.encode_utf16().count() as isize;
+            if sel.length != 0 || sel.location < length {
+                return None;
+            }
+            let range = CfRange { location: sel.location - length, length };
+            let param = Owned::new(unsafe { AXValueCreate(CF_RANGE, (&range as *const CfRange).cast()) })?;
+            return string(&parameterized(&focused, "AXStringForRange", &param)?);
+        }
+        // web views (browsers, Electron, WebKit Mail): text markers
+        let selection = attribute(&focused, "AXSelectedTextMarkerRange")?;
+        if parameterized(&focused, "AXStringForTextMarkerRange", &selection)
+            .and_then(|s| string(&s))
+            .is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        let caret = parameterized(&focused, "AXStartTextMarkerForTextMarkerRange", &selection)?;
+        let start = attribute(&focused, "AXStartTextMarker")?;
+        let before = marker_range(&focused, &start, &caret)?;
+        let text = parameterized(&focused, "AXStringForTextMarkerRange", &before).and_then(|s| field_string(&s))?;
+        let want = expected.chars().count();
+        let tail = text.char_indices().rev().nth(want.saturating_sub(1)).map_or(text.as_str(), |(i, _)| &text[i..]);
+        Some(tail.to_string())
     }
 
     pub(super) fn char_before() -> Option<char> {
-        let system = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
+        let system = Owned::new(unsafe { AXUIElementCreateSystemWide() })?;
+        unsafe { AXUIElementSetMessagingTimeout(system.as_ptr(), 0.25) };
         let focused = attribute(&system, "AXFocusedUIElement")?;
         // native text fields: a character range
         if let Some(sel) = attribute(&focused, "AXSelectedTextRange").and_then(|v| value::<CfRange>(&v, CF_RANGE)) {
@@ -286,7 +320,7 @@ mod ax {
                 return None;
             }
             let range = CfRange { location: sel.location - 1, length: 1 };
-            let param = Owned(unsafe { AXValueCreate(CF_RANGE, (&range as *const CfRange).cast()) });
+            let param = Owned::new(unsafe { AXValueCreate(CF_RANGE, (&range as *const CfRange).cast()) })?;
             return parameterized(&focused, "AXStringForRange", &param).and_then(|s| last_char(&s));
         }
         // web views: text markers
@@ -299,16 +333,16 @@ mod ax {
 
     fn string(s: &Owned) -> Option<String> {
         unsafe {
-            if CFGetTypeID(s.0) != CFStringGetTypeID() {
+            if CFGetTypeID(s.as_ptr()) != CFStringGetTypeID() {
                 return None;
             }
-            Some((*(s.0 as *const CFString)).to_string())
+            Some((*(s.as_ptr() as *const CFString)).to_string())
         }
     }
 
     pub(super) fn selected_text() -> Option<String> {
-        let system = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
+        let system = Owned::new(unsafe { AXUIElementCreateSystemWide() })?;
+        unsafe { AXUIElementSetMessagingTimeout(system.as_ptr(), 0.25) };
         let focused = attribute(&system, "AXFocusedUIElement")?;
         if let Some(s) = attribute(&focused, "AXSelectedText").and_then(|v| string(&v)).filter(|s| !s.is_empty()) {
             return Some(s);
@@ -348,10 +382,10 @@ mod ax {
     fn field_string(s: &Owned) -> Option<String> {
         // SAFETY: check the AX object's type while its owning reference is alive.
         unsafe {
-            if CFGetTypeID(s.0) != CFStringGetTypeID() {
+            if CFGetTypeID(s.as_ptr()) != CFStringGetTypeID() {
                 return None;
             }
-            field_suffix(&*(s.0 as *const CFString))
+            field_suffix(&*(s.as_ptr() as *const CFString))
         }
     }
 
@@ -364,8 +398,8 @@ mod ax {
     }
 
     pub(super) fn field_text() -> Option<String> {
-        let system = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
+        let system = Owned::new(unsafe { AXUIElementCreateSystemWide() })?;
+        unsafe { AXUIElementSetMessagingTimeout(system.as_ptr(), 0.25) };
         let focused = attribute(&system, "AXFocusedUIElement")?;
         if let Some(v) = attribute(&focused, "AXValue").and_then(|v| field_string(&v)).filter(|v| !v.trim().is_empty()) {
             return Some(v);
@@ -379,9 +413,9 @@ mod ax {
 
     pub(super) fn find(pid: isize) -> Option<Anchor> {
         wake(pid as i32);
-        let system = Owned(unsafe { AXUIElementCreateSystemWide() });
+        let system = Owned::new(unsafe { AXUIElementCreateSystemWide() })?;
         // an app that's busy mustn't hold up the release for long
-        unsafe { AXUIElementSetMessagingTimeout(system.0, 0.25) };
+        unsafe { AXUIElementSetMessagingTimeout(system.as_ptr(), 0.25) };
         let focused = attribute(&system, "AXFocusedUIElement")?;
         let bounds = |range: &str, bounds_for: &str| {
             attribute(&focused, range)
@@ -477,7 +511,18 @@ pub fn field_text() -> Option<String> {
             .map(|t| t.display().to_string());
         match doc {
             Ok(t) if !t.trim().is_empty() => Some(t),
-            _ => el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?.CurrentValue().ok().map(|v| v.display().to_string()),
+            _ => el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()?
+                .CurrentValue()
+                .ok()
+                .map(|v| {
+                    let mut text = v.display().to_string();
+                    if let Some((i, _)) = text.char_indices().rev().nth(FIELD_TEXT_MAX - 1) {
+                        text.drain(..i);
+                    }
+                    text
+                }),
         }
     }
 }

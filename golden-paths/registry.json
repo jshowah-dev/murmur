@@ -50,6 +50,9 @@
       "ownerFiles": [
         "src/app.rs",
         "src/audio.rs",
+        "src/audio_out/mod.rs",
+        "src/audio_out/mac.rs",
+        "src/audio_out/win.rs",
         "src/hotkey.rs",
         "src/pipeline.rs",
         "src/clipboard.rs",

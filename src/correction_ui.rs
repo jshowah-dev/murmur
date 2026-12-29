@@ -78,19 +78,21 @@ struct FixApp {
     frame: u32,
     opened: Instant,
     reduced_motion: bool,
+    closing: bool,
     height: f32,
     out: Rc<RefCell<Option<String>>>,
     card: Rc<RefCell<Option<(f32, f32)>>>,
 }
 
 impl FixApp {
-    fn close(&self, ctx: &egui::Context, result: Option<String>) {
+    fn close(&mut self, ctx: &egui::Context, result: Option<String>) {
+        self.closing = true;
         *self.out.borrow_mut() = result;
         // where the card was, for the mote that carries the result to the caret
-        *self.card.borrow_mut() = Some(caret::physical(|| {
-            let r = platform::window_rect(self.hwnd).unwrap_or_default();
-            ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0)
-        }));
+        *self.card.borrow_mut() = caret::physical(|| {
+            platform::window_rect(self.hwnd)
+                .map(|r| ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0))
+        });
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -130,13 +132,14 @@ impl eframe::App for FixApp {
             platform::raise(self.hwnd);
             platform::keep_on_top(self.hwnd);
         }
-        let (submit, cancel) =
-            ctx.input_mut(|i| (i.consume_key(Modifiers::COMMAND, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
-        if submit {
-            return self.close(&ctx, Some(self.text.clone()));
-        }
-        if cancel {
-            return self.close(&ctx, None);
+        if !self.closing {
+            let (submit, cancel) =
+                ctx.input_mut(|i| (i.consume_key(Modifiers::COMMAND, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape)));
+            if submit {
+                self.close(&ctx, Some(self.text.clone()));
+            } else if cancel {
+                self.close(&ctx, None);
+            }
         }
 
         // Short fade-in, then repaint only on input: continuous repainting starves the
@@ -333,6 +336,7 @@ fn card(initial: &str, heard_at: Option<Instant>, dict: Dictionary, anchor: Opti
                 frame: 0,
                 opened: Instant::now(),
                 reduced_motion: editor_kit::reduced_motion(),
+                closing: false,
                 height: 0.0,
                 out: app_out,
                 card: app_card,
@@ -361,9 +365,11 @@ pub mod card_process {
     /// Runs the card in a child process and waits for it.
     pub(super) fn show(initial: &str, heard_at: Option<Instant>, anchor: Option<caret::Anchor>) -> (Option<String>, Option<(f32, f32)>) {
         let run = || -> std::io::Result<String> {
+            let payload = request(initial, heard_at.map(|t| t.elapsed()), anchor);
             let mut child = Command::new(std::env::current_exe()?).arg(FLAG).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-            child.stdin.take().expect("piped").write_all(request(initial, heard_at.map(|t| t.elapsed()), anchor).as_bytes())?;
+            let sent = child.stdin.take().expect("piped").write_all(payload.as_bytes());
             let out = child.wait_with_output()?;
+            sent?;
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         };
         match run() {

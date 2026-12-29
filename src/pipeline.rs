@@ -17,28 +17,28 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 pub enum PipelineCmd {
-    Start,
-    /// Carries the moment the hotkey was released, for the release-to-text timing.
-    Stop(Instant, isize),
+    Start(u64),
+    /// Carries the dictation id and the moment the hotkey was released, for the release-to-text timing.
+    Stop { id: u64, released: Instant, target: isize },
     Configure(Box<Config>, Option<Sender<PreviewCmd>>),
     /// Like Stop, but the words are an instruction for the selected text, which they rewrite.
-    Edit(Instant, isize),
-    Abort,
+    Edit { id: u64, released: Instant, target: isize },
+    Abort(u64),
     Audio(Vec<f32>),
     Shutdown,
 }
 
 pub enum PipelineMsg {
-    Processing,
-    Done(Entry),
+    Processing(u64),
+    Done(u64, Entry),
     /// "Scratch that": nothing was pasted. `undo` when it was said on its own, so the
     /// dictation before it should come back out.
-    Scratch { undo: bool, target: isize },
+    Scratch { id: u64, undo: bool, target: isize },
     /// "Scratch that. <new text>": cleaned but not pasted. The app takes the last dictation back
     /// out, if it can, and pastes this in its place.
-    Replace(Entry, isize),
+    Replace(u64, Entry, isize),
     /// Said above the pill: the dictation couldn't go ahead.
-    Error(String),
+    Error(u64, String),
     /// A settings file changed and is broken; the previous version stays in use.
     FileProblem(FileProblem),
 }
@@ -73,6 +73,7 @@ struct State {
     /// This recording's speech and the text of the chunks already decoded.
     speech: Dictation,
     recording: bool,
+    dictation_id: u64,
     last_used: Instant,
     /// The live preview's thread, when it's on: it hears the same audio and each chunk's text.
     preview: Option<Sender<PreviewCmd>>,
@@ -109,7 +110,7 @@ impl State {
             } else {
                 (String::new(), self.speech.decode_final(rec))
             };
-            let ms = t0.elapsed().as_millis() - split_ms;
+            let ms = t0.elapsed().as_millis().saturating_sub(split_ms);
             // "slow" marks the stalls: what the process used across one says what it waited on
             let slow = if ms > 3 * crate::stt::expected_ms(samples) { " slow" } else { "" };
             log::info!("chunk: {:.1}s audio decoded in {ms}ms{slow}{}", samples as f32 / 16_000.0, before.spent());
@@ -120,13 +121,14 @@ impl State {
         }
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, id: u64) {
+        self.dictation_id = id;
         // first, so the preview model loads while the speech model does, not after it
         self.tell_preview(PreviewCmd::Start);
         if let Err(e) = self.ensure_loaded() {
             log::error!("load model: {e:#}");
             self.tell_preview(PreviewCmd::Stop);
-            let _ = self.tx.send(PipelineMsg::Error(notice::MODEL_LOAD.into()));
+            let _ = self.tx.send(PipelineMsg::Error(id, notice::MODEL_LOAD.into()));
             return;
         }
         self.vad.as_mut().unwrap().reset();
@@ -153,14 +155,14 @@ impl State {
         }
     }
 
-    fn stop(&mut self, released: Instant, edit: bool, target: isize) {
-        if !self.recording {
+    fn stop(&mut self, id: u64, released: Instant, edit: bool, target: isize) {
+        if !self.recording || self.dictation_id != id {
             return;
         }
         let picked_up = Instant::now();
         self.recording = false;
         self.tell_preview(PreviewCmd::Stop);
-        let _ = self.tx.send(PipelineMsg::Processing);
+        let _ = self.tx.send(PipelineMsg::Processing(id));
         // How long the words had all been in when the key came up. Decides whether a decode
         // started in that quiet could be done by then.
         let tail = audio_after_release(picked_up.duration_since(released));
@@ -199,18 +201,18 @@ impl State {
         let decoded = Instant::now();
         let raw = self.speech.take_text();
         if raw.is_empty() {
-            let _ = self.tx.send(PipelineMsg::Done(Entry { raw: String::new(), cleaned: String::new(), inject: None, at: SystemTime::now() }));
+            let _ = self.tx.send(PipelineMsg::Done(id, Entry { raw: String::new(), cleaned: String::new(), inject: None, at: SystemTime::now() }));
             return;
         }
         log::debug!("raw: {raw}");
         if edit {
-            self.edit(raw, target);
+            self.edit(id, raw, target);
             return;
         }
         if cleanup::scratches_itself(&raw, &self.cfg) {
             let undo = cleanup::is_scratch(&raw, &self.cfg);
             log::info!("scratch that (undo {undo})");
-            let _ = self.tx.send(PipelineMsg::Scratch { undo, target });
+            let _ = self.tx.send(PipelineMsg::Scratch { id, undo, target });
             return;
         }
         if let Some(p) = self.snippets.refresh() {
@@ -228,17 +230,17 @@ impl State {
         // A filler-only dictation must not overwrite the clipboard or a selection.
         // An explicit newline is meaningful, so don't trim here.
         if cleaned.is_empty() {
-            let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject: None, at: SystemTime::now() }));
+            let _ = self.tx.send(PipelineMsg::Done(id, Entry { raw, cleaned, inject: None, at: SystemTime::now() }));
             return;
         }
         let cleaned = crate::rewrite::rewrite(&self.cfg, &cleaned).map(|t| shape::after_rewrite(&cleaned, &t, profile)).unwrap_or(cleaned);
         let cleaned_at = Instant::now();
-        if self.cfg.keep_corpus {
-            murmur_lib::corpus::dictated(&raw, &cleaned, profile);
-        }
         if cleanup::opens_with_scratch(&raw, &self.cfg) {
+            if self.cfg.keep_corpus {
+                murmur_lib::corpus::dictated(&raw, &cleaned, profile);
+            }
             log::info!("scratch that, then {} chars", cleaned.chars().count());
-            let _ = self.tx.send(PipelineMsg::Replace(Entry { raw, cleaned, inject: None, at: SystemTime::now() }, target));
+            let _ = self.tx.send(PipelineMsg::Replace(id, Entry { raw, cleaned, inject: None, at: SystemTime::now() }, target));
             return;
         }
         // paste falls back to typing the text in, so an error here is only logged
@@ -254,17 +256,21 @@ impl State {
             ms(decoded, cleaned_at),
             cleaned_at.elapsed().as_millis()
         );
-        let _ = self.tx.send(PipelineMsg::Done(Entry { raw, cleaned, inject, at: SystemTime::now() }));
+        // Write corpus after paste so disk I/O stays off the release-to-text critical path.
+        if self.cfg.keep_corpus {
+            murmur_lib::corpus::dictated(&raw, &cleaned, profile);
+        }
+        let _ = self.tx.send(PipelineMsg::Done(id, Entry { raw, cleaned, inject, at: SystemTime::now() }));
     }
 
     /// Rewrites the selected text by the spoken instruction and pastes the result over it.
-    fn edit(&mut self, instruction: String, target: isize) {
+    fn edit(&mut self, id: u64, instruction: String, target: isize) {
         if inject::check_target(target).is_err() {
-            let _ = self.tx.send(PipelineMsg::Error("Focus changed. Selection left alone.".into()));
+            let _ = self.tx.send(PipelineMsg::Error(id, "Focus changed. Selection left alone.".into()));
             return;
         }
         let Some(selected) = crate::caret::selected_text().filter(|s| !s.trim().is_empty()) else {
-            let _ = self.tx.send(PipelineMsg::Error(notice::EDIT_NO_SELECTION.into()));
+            let _ = self.tx.send(PipelineMsg::Error(id, notice::EDIT_NO_SELECTION.into()));
             return;
         };
         let t0 = Instant::now();
@@ -276,24 +282,26 @@ impl State {
                 let inject = if crate::caret::selected_text().as_deref() == Some(selected.as_str()) {
                     inject::paste(&text, target).map_err(|e| log::error!("paste: {e:#}")).ok()
                 } else { None };
-                let _ = self.tx.send(PipelineMsg::Done(Entry { raw: instruction, cleaned: text, inject, at: SystemTime::now() }));
+                let _ = self.tx.send(PipelineMsg::Done(id, Entry { raw: instruction, cleaned: text, inject, at: SystemTime::now() }));
             }
             Err(e) => {
                 log::warn!("edit: {e:#}");
-                let _ = self.tx.send(PipelineMsg::Error(notice::EDIT_FAILED.into()));
+                let _ = self.tx.send(PipelineMsg::Error(id, notice::EDIT_FAILED.into()));
             }
         }
     }
 
-    fn abort(&mut self) {
-        self.recording = false;
-        self.screen = None;
-        self.tell_preview(PreviewCmd::Stop);
-        self.speech.clear();
-        if let Some(v) = self.vad.as_mut() {
-            v.reset();
+    fn abort(&mut self, id: u64) {
+        if self.dictation_id == id {
+            self.recording = false;
+            self.screen = None;
+            self.tell_preview(PreviewCmd::Stop);
+            self.speech.clear();
+            if let Some(v) = self.vad.as_mut() {
+                v.reset();
+            }
         }
-        let _ = self.tx.send(PipelineMsg::Done(Entry { raw: String::new(), cleaned: String::new(), inject: None, at: SystemTime::now() }));
+        let _ = self.tx.send(PipelineMsg::Done(id, Entry { raw: String::new(), cleaned: String::new(), inject: None, at: SystemTime::now() }));
     }
 
     fn maybe_unload(&mut self) {
@@ -317,7 +325,7 @@ pub fn spawn(
     thread::Builder::new()
         .name("pipeline".into())
         .spawn(move || {
-            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: Dictation::default(), recording: false, last_used: Instant::now(), preview, screen: None };
+            let mut st = State { cfg, dict, snippets, dict_file: DictionaryFile::new(dictionary::path()), tx, vad: None, rec: None, speech: Dictation::default(), recording: false, dictation_id: 0, last_used: Instant::now(), preview, screen: None };
             // Spec § Error handling: a panic is logged and the loop restarts; the tray survives.
             loop {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut st, &rx)));
@@ -325,7 +333,7 @@ pub fn spawn(
                     Ok(()) => break,
                     Err(_) => {
                         log::error!("pipeline panicked; restarting");
-                        let _ = st.tx.send(PipelineMsg::Error(notice::RESTARTED.into()));
+                        let _ = st.tx.send(PipelineMsg::Error(st.dictation_id, notice::RESTARTED.into()));
                         st.recording = false;
                         st.tell_preview(PreviewCmd::Stop);
                         st.speech.clear();
@@ -342,18 +350,57 @@ pub fn spawn(
 /// Returns when Shutdown arrives or the channel closes.
 fn run(st: &mut State, rx: &Receiver<PipelineCmd>) {
     loop {
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(PipelineCmd::Start) => st.start(),
-            Ok(PipelineCmd::Audio(c)) => st.audio(c),
-            Ok(PipelineCmd::Stop(at, target)) => st.stop(at, false, target),
-            Ok(PipelineCmd::Edit(at, target)) => st.stop(at, true, target),
-            Ok(PipelineCmd::Configure(cfg, preview)) => {
-                st.cfg = *cfg;
-                st.preview = preview;
-            },
-            Ok(PipelineCmd::Abort) => st.abort(),
-            Ok(PipelineCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => st.maybe_unload(),
+        let msg = rx.recv_timeout(Duration::from_secs(30));
+        let keep_going = {
+            let step = || match msg {
+                Ok(PipelineCmd::Start(id)) => {
+                    st.start(id);
+                    true
+                }
+                Ok(PipelineCmd::Audio(c)) => {
+                    st.audio(c);
+                    true
+                }
+                Ok(PipelineCmd::Stop { id, released, target }) => {
+                    st.stop(id, released, false, target);
+                    true
+                }
+                Ok(PipelineCmd::Edit { id, released, target }) => {
+                    st.stop(id, released, true, target);
+                    true
+                }
+                Ok(PipelineCmd::Configure(cfg, preview)) => {
+                    if st.cfg.min_silence_ms != cfg.min_silence_ms || st.cfg.vad_model_path() != cfg.vad_model_path() {
+                        st.vad = None;
+                    }
+                    if st.cfg.model_dir_path() != cfg.model_dir_path() || st.cfg.recognition_threads() != cfg.recognition_threads() {
+                        st.rec = None;
+                    }
+                    st.cfg = *cfg;
+                    st.preview = preview;
+                    true
+                }
+                Ok(PipelineCmd::Abort(id)) => {
+                    st.abort(id);
+                    true
+                }
+                Ok(PipelineCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => false,
+                Err(RecvTimeoutError::Timeout) => {
+                    st.maybe_unload();
+                    true
+                }
+            };
+            #[cfg(target_os = "macos")]
+            {
+                objc2::rc::autoreleasepool(|_| step())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                step()
+            }
+        };
+        if !keep_going {
+            return;
         }
     }
 }

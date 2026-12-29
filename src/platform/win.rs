@@ -70,8 +70,18 @@ pub fn raise(w: Window) {
 }
 
 /// Gives the focus back to the window a dictation went to (`inject::foreground_hwnd`).
+/// Does not toggle `HWND_TOPMOST`/`HWND_NOTOPMOST` so pinned always-on-top windows keep their flag.
 pub fn focus_target(target: isize) {
-    raise(Window(target));
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_tid = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != me && AttachThreadInput(fg_tid, me, true).as_bool();
+        let _ = SetForegroundWindow(hwnd(Window(target)));
+        if attached {
+            let _ = AttachThreadInput(fg_tid, me, false);
+        }
+    }
 }
 
 /// Brings the window titled `title` to the front, if there is one, restoring it if minimized.

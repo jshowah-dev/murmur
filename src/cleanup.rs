@@ -18,7 +18,7 @@ fn strip_fillers(text: &str, fillers: &[String]) -> String {
         // "the ER" and "5 mm" are words, not hesitations
         let acronym = raw.len() > 1 && raw.chars().all(|c| c.is_ascii_uppercase());
         let unit = core == "mm" && out.last().is_some_and(|p| p.ends_with(|c: char| c.is_ascii_digit()));
-        if !acronym && !unit && fillers.iter().any(|f| f == &core) {
+        if !acronym && !unit && fillers.iter().any(|f| f.eq_ignore_ascii_case(&core)) {
             opens |= passes_capital(out.last().map(String::as_str), tok);
             // keep the filler's trailing sentence punctuation on the previous token
             if tok.ends_with(['.', '!', '?']) {
@@ -74,7 +74,8 @@ fn stutters(prev: &str, next: &str, opens: bool, dict: &Dictionary) -> bool {
     if crate::phonetic::is_common(&p) || JARGON.contains(&p.as_str()) || in_dictionary(&p, dict) {
         return false;
     }
-    if p.len() >= 2 && n.len() > p.len() + 1 && n.starts_with(&p) {
+    let (p_len, n_len) = (p.chars().count(), n.chars().count());
+    if p_len >= 2 && n_len > p_len + 1 && n.starts_with(&p) {
         return true;
     }
     // Cut-off word whose trailing letter diverged by one char ("reduct reduced", "descrip
@@ -88,7 +89,6 @@ fn stutters(prev: &str, next: &str, opens: bool, dict: &Dictionary) -> bool {
         return false;
     }
     let shared = p.chars().zip(n.chars()).take_while(|(a, b)| a == b).count();
-    let (p_len, n_len) = (p.chars().count(), n.chars().count());
     // cut off with the vowel lost before its last letter: "undr understand", not "admins
     // administrative"
     let lost_vowel = n.chars().nth(shared).is_some_and(|c| !is_consonant(c)) && n.chars().nth(p_len) == p.chars().last() && !p.ends_with('s');
@@ -294,7 +294,7 @@ fn kind(tok: &str, opens_sentence: bool) -> Option<Kind> {
         Some(Kind::Month)
     } else if w.starts_with(|c: char| c.is_ascii_digit()) || NUMBER_WORDS.contains(&w.as_str()) {
         Some(Kind::Number)
-    } else if capital && !opens_sentence && w != "i" && !w.starts_with("i'") {
+    } else if capital && !opens_sentence && w != "i" && !w.starts_with("i'") && !w.starts_with("i\u{2019}") {
         Some(Kind::Name)
     } else {
         None
@@ -395,6 +395,14 @@ fn mark_questions(text: &str) -> String {
         let at_end = chars.peek().is_none_or(|(_, c)| c.is_whitespace());
         if ch == '\n' || (matches!(ch, '.' | '!' | '?') && at_end) {
             let sentence = &text[start..i];
+            let abbrev = ch == '.'
+                && text[start..=i]
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|tok| crate::lists::shortened(tok).is_some());
+            if abbrev {
+                continue;
+            }
             out.push_str(sentence);
             // Don't turn the final dot of an ellipsis ("get...") into "..?"
             out.push(if ch == '.' && !sentence.ends_with('.') && is_question(sentence) { '?' } else { ch });
@@ -431,7 +439,10 @@ fn ends_single_sentence_mark(tok: &str) -> Option<char> {
         if tok.ends_with("..") {
             return None;
         }
-        let stem = tok.trim_end_matches('.').to_ascii_lowercase();
+        let stem = tok
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if ABBREVS.contains(&stem.as_str()) || crate::lists::initials(&stem) {
             return None;
         }
@@ -569,6 +580,12 @@ fn drop_scratched(text: &str) -> String {
             start = i + 1;
         }
     }
+    if start < tokens.len() {
+        let words: Vec<String> = tokens[start..].iter().map(|t| bare(t)).collect();
+        if is_scratch_words(&words) {
+            keep_from = tokens.len();
+        }
+    }
     tokens[keep_from..].join(" ")
 }
 
@@ -688,8 +705,9 @@ fn apply_symbols(text: &str, symbols: &std::collections::BTreeMap<String, String
     let mut i = 0;
     while i < tokens.len() {
         let lead = bare(tokens[i]);
-        let forced = lead == "symbol" && phrase_at(i + 1).is_some();
-        if lead == "literal" {
+        let plain_lead = !tokens[i].ends_with(|c: char| !c.is_alphanumeric());
+        let forced = plain_lead && lead == "symbol" && phrase_at(i + 1).is_some();
+        if plain_lead && lead == "literal" {
             if let Some((n, _)) = phrase_at(i + 1) {
                 pieces.extend(tokens[i + 1..=i + n].iter().map(|t| (t.to_string(), false, false)));
                 i += 1 + n;
@@ -792,7 +810,7 @@ fn clock(tok: &str, next: Option<&str>) -> Option<String> {
     let trail = &tok[core.len()..];
     let (h, m) = match core.split_once('.') {
         Some((h, m)) => (h, m),
-        None if (3..=4).contains(&core.len()) => core.split_at(core.len() - 2),
+        None if core.is_ascii() && (3..=4).contains(&core.len()) => core.split_at(core.len() - 2),
         None => return None,
     };
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
@@ -883,7 +901,11 @@ fn date_or_time(tokens: &[&str], i: usize, out: &[String]) -> Option<(String, us
         return None;
     }
     let oh = tokens.get(i + 1).is_some_and(|t| t.eq_ignore_ascii_case("oh"));
-    let (second, ord, n) = number_at(tokens, i + 1 + oh as usize)?;
+    let second_idx = i + 1 + oh as usize;
+    if tokens.get(second_idx).is_none_or(|t| t.starts_with(|c: char| !c.is_alphanumeric())) {
+        return None;
+    }
+    let (second, ord, n) = number_at(tokens, second_idx)?;
     // "one second" is a moment, not January 2nd
     if ord && second < 10 {
         return None;
@@ -901,7 +923,8 @@ fn date_or_time(tokens: &[&str], i: usize, out: &[String]) -> Option<(String, us
         if w.len() == 4 && w.starts_with("20") && w.chars().all(|c| c.is_ascii_digit()) {
             return Some((w.to_string(), 1));
         }
-        let (y, yord, yn) = number_at(tokens, i + 1 + n + 1).filter(|_| w == "twenty")?;
+        let (y, yord, yn) = number_at(tokens, i + 1 + n + 1)
+            .filter(|_| w == "twenty" && tokens.get(i + 1 + n).is_some_and(|t| t.chars().all(char::is_alphanumeric)))?;
         (!yord && y >= 10).then(|| (format!("20{y}"), yn + 1))
     });
     let (dtrail, dnext) = year.as_ref().map_or((trail, next.clone()), |(_, yn)| ends(n + yn));
@@ -1033,11 +1056,12 @@ fn number_run_from(tokens: &[&str], i: usize, start: u64, start_part: Option<Par
         if !fits {
             break;
         }
+        let tail = &t[t.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
         match part {
             Part::Hundred => current *= 100,
             Part::Scale => {
                 last_scale = v;
-                if v >= 1_000_000 && total == 0 && current < 1000 && tokens.get(k + 1).is_none_or(|n| number(&bare(n)).is_none()) {
+                if v >= 1_000_000 && total == 0 && current < 1000 && (!tail.is_empty() || tokens.get(k + 1).is_none_or(|n| number(&bare(n)).is_none())) {
                     big = Some(if v == 1_000_000 { "million" } else { "billion" });
                 } else {
                     total += current * v;
@@ -1051,7 +1075,6 @@ fn number_run_from(tokens: &[&str], i: usize, start: u64, start_part: Option<Par
         }
         last = Some(if part == Part::Unit && last == Some(Part::Tens) { Part::TensUnit } else { part });
         k += 1;
-        let tail = &t[t.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
         if ord || big.is_some() || !tail.is_empty() {
             ordinal = ord;
             trail = tail.to_string();
@@ -1367,7 +1390,7 @@ fn apply_punctuation(text: &str) -> String {
     let mut opens = false;
     let mut i = 0;
     while i < tokens.len() {
-        if bare(tokens[i]) == "literal" {
+        if !tokens[i].ends_with(|c: char| !c.is_alphanumeric()) && bare(tokens[i]) == "literal" {
             if let Some((n, _)) = phrase_at(i + 1) {
                 out.extend(tokens[i + 1..=i + n].iter().map(|t| t.to_string()));
                 i += 1 + n;
@@ -2576,5 +2599,32 @@ Jeff"
         ] {
             assert_eq!(clean(keep, &d, &Snippets::default(), &c), keep, "{keep}");
         }
+    }
+
+    #[test]
+    fn non_ascii_tokens_after_time_prepositions_do_not_panic() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        for s in ["Selling at €5.", "Capped at £5.", "Stop at — now.", "Wait until …", "By 🎉."] {
+            assert!(!clean(s, &d, &none, &c).is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn unpunctuated_scratch_and_abbreviation_questions_and_boundaries() {
+        let (d, c) = bare_env();
+        let none = Snippets::default();
+        assert!(super::scratches_itself("Scratch that", &c));
+        assert!(super::scratches_itself("Um, delete that", &c));
+        assert!(super::scratches_itself("Send it Monday. Scratch that", &c));
+        assert_eq!(clean("Can you call Dr. Smith.", &d, &none, &c), "Can you call Dr. Smith?");
+        assert_eq!(clean("Is the meeting at 5 p.m. today.", &d, &none, &c), "Is the meeting at 5 p.m. today?");
+        assert_eq!(clean("It cost five million. Two days later.", &d, &none, &c), "It cost 5 million. Two days later.");
+        assert_eq!(clean("Use that symbol. Dot.", &d, &none, &c), "Use that symbol. Dot.");
+        assert_eq!(clean("He was very literal. Dot.", &d, &none, &c), "He was very literal. Dot.");
+        assert_eq!(clean("Fix bugs (e.g. login crashes).", &d, &none, &c), "Fix bugs (e.g. login crashes).");
+        assert_eq!(clean("Due on eleven twenty-two twenty. Twenty-six people came.", &d, &none, &c), "Due on 11 22 20. 26 people came.");
+        assert_eq!(clean("Due on eleven (twenty-two).", &d, &none, &c), "Due on 11 (twenty-two).");
+        assert_eq!(clean("I saw Jim, sorry, I’m late.", &d, &none, &c), "I saw Jim, sorry, I’m late.");
     }
 }

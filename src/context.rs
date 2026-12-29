@@ -78,7 +78,7 @@ pub fn classify(exe: &str, title: &str, cfg: &Config) -> Profile {
         return Profile::Plain;
     }
     let title = if is_browser(&exe) { title.to_lowercase() } else { String::new() };
-    let app = |apps: &[String]| apps.iter().any(|a| a.to_lowercase() == exe);
+    let app = |apps: &[String]| apps.iter().any(|a| a.eq_ignore_ascii_case(&exe));
     let titled = |titles: &[String]| titles.iter().any(|t| !t.is_empty() && title.contains(&t.to_lowercase()));
     if app(&cfg.email_apps) || titled(&cfg.email_titles) {
         Profile::Email
@@ -190,12 +190,13 @@ const SCREEN_WORDS_MAX: usize = 300;
 /// that aren't common words or acronyms ("Vanaja", "Delgado", "Brinks"), each once.
 pub fn screen_words(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for raw in text.split(|c: char| !(c.is_alphabetic() || c == '\'' || c == '’')) {
         let w = raw.trim_matches(|c| c == '\'' || c == '’');
         let w = w.strip_suffix("'s").or_else(|| w.strip_suffix("’s")).unwrap_or(w);
         let n = w.chars().count();
         let capitalised = w.chars().next().is_some_and(char::is_uppercase) && !w.chars().all(char::is_uppercase);
-        if n >= 3 && capitalised && w.chars().all(char::is_alphabetic) && !crate::phonetic::is_common(w) && !out.iter().any(|o| o == w) {
+        if n >= 3 && capitalised && w.chars().all(char::is_alphabetic) && !crate::phonetic::is_common(w) && seen.insert(w) {
             out.push(w.to_string());
             if out.len() == SCREEN_WORDS_MAX {
                 break;

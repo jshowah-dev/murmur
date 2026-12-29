@@ -164,7 +164,11 @@ fn move_question_mark(text: &str) -> String {
             let prev_dot = i > 0 && bytes[i - 1] == b'.';
             let next_byte = bytes.get(i + 1).copied();
             let at_end = next_byte.is_none_or(|b| b.is_ascii_whitespace());
-            if !prev_dot && at_end {
+            let abbrev = text[..=i]
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|tok| crate::lists::shortened(tok).is_some());
+            if !prev_dot && at_end && !abbrev {
                 let mut out = String::with_capacity(text.len());
                 out.push_str(&text[..i]);
                 out.push('?');
@@ -194,7 +198,7 @@ pub fn join_seam(prev: &str, next: &str, heard: &str) -> Option<(String, String)
         return None;
     }
     // the model's own mark at the split, a comma or nothing
-    let mark = &end[end.trim_end_matches(|c: char| !c.is_alphanumeric()).len()..];
+    let mark = if end.ends_with(',') { "," } else { "" };
     let was_question = prev.ends_with('?');
     let joined_prev = format!("{}{mark}", prev.trim_end_matches(['.', '?', '!', ',']));
     let mut joined_next = if start.starts_with(char::is_lowercase) {
@@ -338,6 +342,12 @@ mod tests {
                 "new orchestrator to pick up"
             ),
             Some("Should we start a new orchestrator to pick up the items? Thanks.".into())
+        );
+        // Trailing non-comma punctuation is never doubled, and abbreviations keep their period.
+        assert_eq!(joined("Check (foo).", "now.", "check (foo) now"), Some("Check (foo) now.".into()));
+        assert_eq!(
+            joined("Can we meet?", "Dr. Smith tomorrow.", "can we meet Dr. Smith tomorrow"),
+            Some("Can we meet Dr. Smith tomorrow?".into())
         );
     }
 }

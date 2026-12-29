@@ -10,14 +10,25 @@ app=target/release/Murmur.app
 name="murmur-v$version-macos-$(uname -m)"
 
 stage=$(mktemp -d)
-# ditto keeps the bundle's signature and extended attributes intact
+app_zip=""
+trap 'rm -rf "$stage" "$app_zip"' EXIT
+
+# With MURMUR_NOTARY_PROFILE (a `xcrun notarytool store-credentials` profile name), notarize and
+# staple Murmur.app before packing the DMG so the installed app carries its own offline ticket,
+# then sign, notarize and staple the DMG as well.
+if [ -n "${MURMUR_NOTARY_PROFILE:-}" ]; then
+  app_zip=$(mktemp -t murmur-app).zip
+  rm -f "$app_zip"
+  ditto -c -k --keepParent "$app" "$app_zip"
+  xcrun notarytool submit "$app_zip" --keychain-profile "$MURMUR_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$app"
+fi
+
+# ditto keeps the bundle's signature, stapled ticket and extended attributes intact
 ditto "$app" "$stage/Murmur.app"
 ln -s /Applications "$stage/Applications"
 hdiutil create -volname "Murmur $version" -srcfolder "$stage" -format UDZO -ov "$name.dmg" > /dev/null
-rm -rf "$stage"
 
-# With MURMUR_NOTARY_PROFILE (a `xcrun notarytool store-credentials` profile name) the DMG is signed
-# with the app's Developer ID identity, notarized and stapled; the checksum below covers the result.
 if [ -n "${MURMUR_NOTARY_PROFILE:-}" ]; then
   identity=${MURMUR_SIGN_IDENTITY:?set MURMUR_SIGN_IDENTITY to the Developer ID Application identity}
   codesign --force --sign "$identity" --timestamp "$name.dmg"

@@ -368,10 +368,10 @@ impl Pill {
                 }
             }
         }
-        let (near, near_x) = if resting && !self.reduced { near() } else { (0.0, look.near_x) };
+        let (near, near_x) = if resting && !self.reduced { near() } else { (0.0, 0.0) };
         // quantized so a still cursor or a far one causes no repaints
         look.near = (near * 64.0).round() / 64.0;
-        look.near_x = (near_x * 64.0).round() / 64.0;
+        look.near_x = if look.near > 0.0 { (near_x * 64.0).round() / 64.0 } else { 0.0 };
         look.pulse = match self.pulse_at {
             Some(t0) => {
                 let p = (now - t0).as_secs_f32() / motion::scaled(motion::duration::EMPHASIS).as_secs_f32();
@@ -411,6 +411,10 @@ impl Pill {
     fn pulse(&mut self) {
         self.pulse_at = Some(Instant::now());
     }
+
+    fn is_animating(&self) -> bool {
+        !self.state.is_resting() || self.look.grow > 0.0 || self.look.hover > 0.0 || self.look.near > 0.0 || self.pulse_at.is_some()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -422,6 +426,7 @@ pub use mac::{live, Overlay};
 pub struct Overlay {
     hwnd: HWND,
     pill: Pill,
+    last_pos: Option<(i32, i32)>,
 }
 
 #[cfg(windows)]
@@ -480,7 +485,7 @@ impl Overlay {
                 0, 0, W, H,
                 None, None, Some(hinst.into()), None,
             )?;
-            Ok(Overlay { hwnd, pill: Pill::new(reduced_motion()) })
+            Ok(Overlay { hwnd, pill: Pill::new(reduced_motion()), last_pos: None })
         }
     }
 
@@ -492,7 +497,6 @@ impl Overlay {
             let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let r: RECT = if GetMonitorInfoW(mon, &mut mi).as_bool() { mi.rcWork } else { RECT { left: 0, top: 0, right: 1920, bottom: 1080 } };
-            let _ = GetWindowRect(fg, &mut RECT::default());
             ((r.left + r.right) / 2 - w / 2, r.bottom - h - 24)
         }
     }
@@ -500,6 +504,7 @@ impl Overlay {
     fn paint(&mut self) {
         let (w, h, pixels) = render(self.pill.state, self.pill.look);
         let (x, y) = self.target_position(w, h);
+        self.last_pos = Some((x, y));
         canvas::push(self.hwnd, x, y, w, h, &pixels);
     }
 
@@ -559,8 +564,15 @@ impl Overlay {
     /// Re-paint the resting pill so it follows the foreground window's monitor.
     pub fn refresh_resting(&mut self) {
         if self.pill.state.is_resting() {
-            self.paint();
+            let (w, h, _) = self.pill.state.geometry();
+            if self.last_pos != Some(self.target_position(w, h)) {
+                self.paint();
+            }
         }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.pill.is_animating()
     }
 
     /// Steps the pill one frame; repaints only when the look changed.
@@ -1105,5 +1117,15 @@ mod tests {
         // freeze this guards against was over 20 ms a frame
         let budget = Duration::from_millis(if cfg!(debug_assertions) { 40 } else { 8 });
         assert!(each < budget, "{each:?} a frame");
+    }
+
+    #[test]
+    fn far_cursor_movement_causes_no_idle_repaints() {
+        let mut p = Pill::new(false);
+        let pill = RECT { left: 700, top: 0, right: 900, bottom: 32 };
+        // First settle at rest with cursor far below the pill.
+        let _ = p.step(false, || nearness((750, 500), pill));
+        assert!(!p.step(false, || nearness((820, 500), pill)), "horizontal movement far from pill must not dirty look");
+        assert!(!p.step(false, || nearness((880, 500), pill)), "horizontal movement far from pill must not dirty look");
     }
 }

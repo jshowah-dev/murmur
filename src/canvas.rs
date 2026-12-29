@@ -294,7 +294,21 @@ mod coretext {
 
     /// `s` laid out in the system font at `px` to the em.
     pub(super) fn line(s: &str, px: f64) -> Option<CFRetained<CTLine>> {
-        let font = unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, px, None) }?;
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        thread_local! {
+            static FONTS: RefCell<HashMap<i32, CFRetained<CTFont>>> = RefCell::new(HashMap::new());
+        }
+        let key = (px * 10.0).round() as i32;
+        let font = FONTS.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if let Some(f) = map.get(&key) {
+                return Some(f.clone());
+            }
+            let f = unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, px, None) }?;
+            map.insert(key, f.clone());
+            Some(f)
+        })?;
         let attrs = CFDictionary::from_slices(&[unsafe { kCTFontAttributeName }], &[&*font]);
         let text = CFString::from_str(s);
         let attributed = unsafe { CFAttributedString::new(None, Some(&text), Some(attrs.as_opaque())) }?;
@@ -336,6 +350,9 @@ mod coretext {
 /// 32-bit DIB and UpdateLayeredWindow.
 #[cfg(windows)]
 pub(crate) fn push(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, pixels: &[u32]) {
+    if w <= 0 || h <= 0 || pixels.len() != (w as usize).saturating_mul(h as usize) {
+        return;
+    }
     unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
@@ -354,6 +371,9 @@ pub(crate) fn push(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, pixels: &[u32]) {
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bmp: HBITMAP = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
         if bmp.is_invalid() || bits.is_null() {
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+            }
             let _ = DeleteDC(mem);
             ReleaseDC(None, screen);
             return;

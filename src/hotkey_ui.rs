@@ -16,8 +16,18 @@ const POLL: Duration = Duration::from_millis(30);
 
 const SHIFT_TAKEN: &str = "Shift is taken: Shift with the talk key fixes your last dictation.";
 const KEY_IN_USE: &str = "That key does something in the app you're in, so it can't be the talk key.";
+#[cfg(windows)]
 const WIN_ALONE: &str = "The Windows key only works together with Ctrl or Alt.";
+#[cfg(not(windows))]
+const WIN_ALONE: &str = "Command only works together with Control or Option.";
+#[cfg(windows)]
 const CHORD_KEYS: &str = "Only Ctrl, Alt and the Windows key can be held together.";
+#[cfg(not(windows))]
+const CHORD_KEYS: &str = "Only Control, Option and Command can be held together.";
+#[cfg(windows)]
+const PICKER_PROMPT: &str = "Press the key you want to hold to talk, or hold Ctrl, Alt or Win together.";
+#[cfg(not(windows))]
+const PICKER_PROMPT: &str = "Press the key you want to hold to talk, or hold Control, Option or Command together.";
 
 /// Follows the keys through one press: everything held between the first key going down and the
 /// last one coming up, offered once they're all let go. That way Enter is never pressed with a
@@ -173,7 +183,7 @@ impl eframe::App for PickerApp {
                         ui.label(RichText::new("Cancel").size(12.0).color(MUTED));
                     });
                 });
-                ui.label(RichText::new("Press the key you want to hold to talk, or hold Ctrl, Alt or Win together.").color(MUTED));
+                ui.label(RichText::new(PICKER_PROMPT).color(MUTED));
                 ui.add_space(10.0);
                 Frame::new()
                     .stroke(Stroke::new(1.0, BORDER))

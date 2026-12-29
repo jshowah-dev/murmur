@@ -323,6 +323,9 @@ impl Dictionary {
                 } else {
                     continue;
                 };
+                if !first.core.eq_ignore_ascii_case(written) {
+                    fix_article(&mut out, first.core, written);
+                }
                 append_term(&mut out, first.lead, written, suffix, last.trail);
                 i += n;
                 continue 'outer;
@@ -384,8 +387,10 @@ impl Dictionary {
                 // since exact matching ignores case. A common word stays as the model cased it.
                 if !n_word.is_empty() && o_word != n_word && o_word.eq_ignore_ascii_case(n_word) && !phonetic::is_common(n_word) {
                     if let Some(t) = this.terms.iter_mut().find(|t| t.written.eq_ignore_ascii_case(n_word)) {
-                        t.written = n_word.to_string();
-                        learned.push(t.clone());
+                        if t.written != n_word {
+                            t.written = n_word.to_string();
+                            learned.push(Term { written: t.written.clone(), spoken: vec![], phonetic: t.phonetic });
+                        }
                     } else {
                         let t = Term { written: n_word.to_string(), spoken: vec![], phonetic: false };
                         this.terms.push(t.clone());
@@ -401,9 +406,9 @@ impl Dictionary {
                         conflicts.push(format!("“{spoken}” already matches “{}”. This edit won’t change that mapping.", owner.written));
                     } else if let Some(t) = this.terms.iter_mut().find(|t| t.written.eq_ignore_ascii_case(n_core)) {
                         if !t.spoken.iter().any(|s| s.eq_ignore_ascii_case(&spoken)) {
-                            t.spoken.push(spoken);
+                            t.spoken.push(spoken.clone());
+                            learned.push(Term { written: t.written.clone(), spoken: vec![spoken], phonetic: t.phonetic });
                         }
-                        learned.push(t.clone());
                     } else {
                         let t = Term { written: n_core.to_string(), spoken: vec![spoken], phonetic: true };
                         this.terms.push(t.clone());

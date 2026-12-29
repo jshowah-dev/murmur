@@ -318,6 +318,7 @@ impl Tray {
         #[cfg(windows)]
         let ok = balloon(&self._icon, title, body);
         log::info!("notify: {title}: {body} (balloon accepted: {ok})");
+        #[cfg(windows)]
         if !ok {
             // Fallback: Shell_NotifyIconW failed, use the tooltip as a lightweight notice.
             let _ = self._icon.set_tooltip(Some(format!("Murmur — {title}: {body}")));
@@ -429,14 +430,16 @@ fn balloon(icon: &TrayIcon, title: &str, body: &str) -> bool {
     false
 }
 
-/// Copies `s` into a fixed-size UTF-16 buffer, truncating on a UTF-16 code-unit boundary
-/// (leaving room for the trailing NUL) if it doesn't fit. This truncation point may fall
-/// in the middle of a surrogate pair, splitting it.
+/// Copies `s` into a fixed-size UTF-16 buffer without splitting a surrogate pair
+/// (leaving room for the trailing NUL).
 #[cfg(windows)]
 fn set_wide_field<const N: usize>(field: &mut [u16; N], s: &str) {
     let wide: Vec<u16> = s.encode_utf16().collect();
     let max = N - 1;
-    let len = wide.len().min(max);
+    let mut len = wide.len().min(max);
+    if len > 0 && (0xD800..=0xDBFF).contains(&wide[len - 1]) {
+        len -= 1;
+    }
     field[..len].copy_from_slice(&wide[..len]);
     field[len] = 0;
 }
