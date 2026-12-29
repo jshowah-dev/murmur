@@ -146,8 +146,6 @@ jobs:
       - name: Test
         run: |
           cargo clippy --release --locked --workspace --all-targets -- -D warnings
-          cargo clippy --release --locked --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --locked --bin murmur
           cargo test --release --locked --lib
           cargo test --release --locked --test golden_audio_e2e

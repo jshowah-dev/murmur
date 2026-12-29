@@ -10,15 +10,15 @@ app=target/release/Murmur.app
 name="murmur-v$version-macos-$(uname -m)"
 
 stage=$(mktemp -d)
-app_zip=""
-trap 'rm -rf "$stage" "$app_zip"' EXIT
+app_tmp=""
+trap 'rm -rf "$stage" "$app_tmp"' EXIT
 
 # With MURMUR_NOTARY_PROFILE (a `xcrun notarytool store-credentials` profile name), notarize and
 # staple Murmur.app before packing the DMG so the installed app carries its own offline ticket,
 # then sign, notarize and staple the DMG as well.
 if [ -n "${MURMUR_NOTARY_PROFILE:-}" ]; then
-  app_zip=$(mktemp -t murmur-app).zip
-  rm -f "$app_zip"
+  app_tmp=$(mktemp -d)
+  app_zip="$app_tmp/Murmur.app.zip"
   ditto -c -k --keepParent "$app" "$app_zip"
   xcrun notarytool submit "$app_zip" --keychain-profile "$MURMUR_NOTARY_PROFILE" --wait
   xcrun stapler staple "$app"

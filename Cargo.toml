@@ -1,6 +1,6 @@
 [package]
 name = "murmur"
-version = "0.5.53"
+version = "0.5.54"
 license = "MIT"
 edition = "2021"
 build = "build.rs"

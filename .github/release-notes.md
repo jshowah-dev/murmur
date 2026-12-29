@@ -1,7 +1,6 @@
-Names on your screen no longer replace ordinary words, and a dictation that ends on a number no longer crashes.
+Reliability, idle efficiency, and a 33% smaller macOS app bundle.
 
-- **Names from the text field:** a word you said is kept when it's a form of an everyday word. "Cleaned" became "Cleanup" when that was on screen, "failing" became "Filings", and "resets" became "Recents". When a name is corrected, the "a" or "an" before it now matches ("an Eon review" is "a Neon review").
-- **Crash:** text that stopped at "twenty" or "nineteen" with nothing after it crashed the cleanup. It was seen once, in the live preview.
-- **Numbers:** "three sixty" is 360 and "two fifty K" is 250 K, not "3 60" and "2 50 K". "You two" and "the two of you" stay words.
-
-Replayed through the full cleanup: "No, I want it all cleaned up. Thanks.", "Or yeah, Brink's three sixty portal rather." and "How about you two audit our environment."
+- **Idle battery & responsiveness:** Murmur no longer resamples mic audio or repaints the resting pill when idle, switches the event loop to event-driven waits, and overlaps the 100 ms key-release tail with caret lookup.
+- **Cleanup & browser fixes:** non-ASCII currency/punctuation after time prepositions no longer panics cleanup, unpunctuated "Scratch that" and browser/Electron fields work reliably via macOS text-marker fallback, and back-to-back dictations can no longer cross-wire.
+- **Audio, clipboard & multi-monitor safety:** macOS speaker muting restores linked stereo channels cleanly, Windows keeps exact-endpoint unmute and preserves autostart across silent updates, clipboard writes are marked transient on macOS and preserve pending restores on write errors, and overlays scale dynamically across monitors.
+- **Smaller bundle:** dropped unused `sherpa-onnx-cxx-api` libraries and stripped release dylibs (macOS app bundle 51 MB -> 34 MB), with `Murmur.app` notarized and stapled before DMG packaging.
