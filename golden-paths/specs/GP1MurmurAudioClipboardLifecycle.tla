@@ -12,7 +12,8 @@
  *   - src/pipeline.rs      (generation-tagged Start / Stop / Edit / Abort / Error / Shutdown)
  *   - src/clipboard.rs     (atomic put() with non-clobbering write-error recovery, RAII Swapped guard,
  *                           delayed restore, finish())
- *   - src/inject/*.rs      (target window verification + Cmd+V / Ctrl+V + immediate restore on SendInput error)
+ *   - src/inject/*.rs      (target window verification, Cmd+V / Ctrl+V + immediate restore on SendInput error,
+ *                           and surrogate-safe Unicode typing fallback)
  *
  * Safety invariants proved exhaustively by TLC:
  *   1. MicClosedOnCancel              — on-demand mic handle always closes on hotkey cancel.

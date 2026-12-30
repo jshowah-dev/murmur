@@ -151,7 +151,7 @@ fn type_unicode(text: &str, target: isize) -> Result<()> {
             batch.push(key(VK_RETURN, true));
         } else {
             let mut buf = [0u16; 2];
-            for &u in ch.encode_utf16(&mut buf) {
+            for &u in ch.encode_utf16(&mut buf).iter() {
                 for up in [false, true] {
                     batch.push(INPUT {
                         r#type: INPUT_KEYBOARD,
